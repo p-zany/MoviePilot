@@ -11952,6 +11952,63 @@
         "target": ""
       }
     ],
+    "app.sdk.resources": [
+      {
+        "kind": "import",
+        "name": "AcquisitionProvider",
+        "target": "app.domain.resources.AcquisitionProvider"
+      },
+      {
+        "kind": "import",
+        "name": "AcquisitionRequest",
+        "target": "app.domain.resources.AcquisitionRequest"
+      },
+      {
+        "kind": "import",
+        "name": "AcquisitionResult",
+        "target": "app.domain.resources.AcquisitionResult"
+      },
+      {
+        "kind": "import",
+        "name": "AcquisitionStatus",
+        "target": "app.domain.resources.AcquisitionStatus"
+      },
+      {
+        "kind": "import",
+        "name": "RESOURCE_EXTENSION_API_VERSION",
+        "target": "app.domain.resources.RESOURCE_EXTENSION_API_VERSION"
+      },
+      {
+        "kind": "import",
+        "name": "Resource",
+        "target": "app.domain.resources.Resource"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceCapabilities",
+        "target": "app.domain.resources.ResourceCapabilities"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceSchema",
+        "target": "app.domain.resources.ResourceSchema"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceSource",
+        "target": "app.domain.resources.ResourceSource"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceType",
+        "target": "app.domain.resources.ResourceType"
+      },
+      {
+        "kind": "import",
+        "name": "SearchRequest",
+        "target": "app.domain.resources.SearchRequest"
+      }
+    ],
     "app.sdk.scheduler": [
       {
         "kind": "import",

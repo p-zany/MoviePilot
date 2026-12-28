@@ -18,6 +18,7 @@ from app.db.plugin.registry import get_database as get_plugin_database
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.plugin import plugin_notification_icon_reference
+from app.domain.resources import ResourceCapabilities
 from app.runtime.events import EventManager
 from app.runtime.extensions.plugin.datadir import resolve_plugin_data_directory
 from app.schemas.message import (
@@ -303,6 +304,14 @@ class _PluginBase(metaclass=ABCMeta):
         }
         """
         pass
+
+    def get_capabilities(self) -> ResourceCapabilities | None:
+        """
+        声明本实例提供的资源类型、搜索源和获取方式。仅在插件启用后读取。
+
+        :return: 同一批次的完整资源声明。旧插件无需实现，默认不提供资源能力。
+        """
+        return None
 
     def get_media_source(self) -> Optional[List[Dict[str, Any]]]:
         """

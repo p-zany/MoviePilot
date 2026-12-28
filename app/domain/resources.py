@@ -1,0 +1,261 @@
+"""
+资源发现和获取的领域契约。媒体身份、来源内的资源标识和交付任务各自独立。
+"""
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Annotated, Final, Optional, Protocol, Self, runtime_checkable
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, model_validator
+
+# 标识插件声明所依赖的资源契约版本，与宿主及插件发行版本独立。
+RESOURCE_EXTENSION_API_VERSION: Final[int] = 1
+
+_IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$"
+_Identifier = Annotated[str, Field(max_length=128, pattern=_IDENTIFIER_PATTERN)]
+
+
+def is_resource_identifier(value: object) -> bool:
+    """
+    检查类型、来源或获取方的稳定标识。
+
+    :param value: 插件声明的标识
+    :return: 是否为长度不超过 128 的小写标识，可用点号分隔命名空间
+    """
+    return isinstance(value, str) and len(value) <= 128 and re.fullmatch(_IDENTIFIER_PATTERN, value) is not None
+
+
+def _check_text(value: str) -> str:
+    """
+    拒绝空白、首尾空格及控制字符，避免不同标识经清理后发生冲突。
+    """
+    if not value or value.strip() != value or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("文本不能为空、含首尾空白或含控制字符")
+    return value
+
+
+_Text = Annotated[str, AfterValidator(_check_text)]
+
+
+class _Contract(BaseModel):
+    """
+    宿主和插件交换的值对象。跨界重验已有实例，拒绝未声明字段及隐式类型转换。
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, validate_default=True, revalidate_instances="always",
+        allow_inf_nan=False,
+    )
+
+
+class ResourceSchema(_Contract):
+    """
+    插件继承此模型声明资源专有的 JSON 属性，使用 model_json_schema 提供字段描述。
+
+    默认声明不接受任何属性。属性只描述候选，不携带凭据、播放直链或下载命令。
+    """
+
+
+class _MediaSelection(_Contract):
+    """
+    可选的媒体身份与单季集号。未确定媒体身份时保留空值，不猜测媒体来源。
+    """
+
+    media_source: Optional[_Text] = Field(default=None, description="元数据来源，和媒体类型、编号一起提供")
+    media_type: Optional[_Text] = Field(default=None, description="元数据来源中的媒体类型")
+    media_id: Optional[_Text] = Field(default=None, description="元数据来源和媒体类型范围内的媒体编号")
+    season: Optional[int] = Field(default=None, ge=0, description="季号，0 为特别篇，缺省表示未指定")
+    episodes: tuple[PositiveInt, ...] = Field(default=(), description="同一季的不重复集号，空元组表示未指定")
+
+    @model_validator(mode="after")
+    def _check_selection(self) -> Self:
+        """
+        媒体身份三项必须同时存在或同时缺省。有集号时必须明确季号，且集号不得重复。
+        """
+        if (self.media_source, self.media_type, self.media_id).count(None) not in (0, 3):
+            raise ValueError("请完整指定媒体来源、类型与编号")
+        if self.episodes and self.season is None:
+            raise ValueError("指定集号时必须指定季号")
+        if len(self.episodes) != len(set(self.episodes)):
+            raise ValueError("同一季的集号不能重复")
+        return self
+
+
+class SearchRequest(_MediaSelection):
+    """
+    请求来源按关键词和已知媒体信息检索。搜索只提供候选，不提交获取任务。
+    """
+
+    query: _Text = Field(..., description="非空的搜索关键词")
+
+
+class Resource(_MediaSelection):
+    """
+    一条资源候选，由类型、来源和来源内的稳定标识共同定位。
+
+    通用字段在构造时检查。交由获取方前，宿主还须使用对应类型声明校验扩展属性。
+    """
+
+    type_id: _Identifier = Field(..., description="注册的资源类型标识")
+    source_id: _Identifier = Field(..., description="提供此候选的搜索源标识")
+    resource_id: _Text = Field(..., description="来源内稳定的资源标识，与媒体编号及任务编号独立")
+    title: _Text = Field(..., description="来源提供的资源标题")
+    duration_seconds: Optional[PositiveInt] = Field(default=None, description="时长，单位为秒，未知时留空")
+    resolution: Optional[_Text] = Field(default=None, description="画面分辨率，例如 1080p，未知时留空")
+    attributes: dict[str, JsonValue] = Field(default_factory=dict, description="由资源类型声明约束的扩展属性")
+
+
+class ResourceType(_Contract):
+    """
+    一类资源的显示名称与属性声明。属性模型保留在进程内，跨进程只传输其 JSON Schema。
+    """
+
+    type_id: _Identifier = Field(..., description="全局唯一的资源类型标识")
+    name: _Text = Field(..., description="展示给用户的类型名称")
+    attributes: type[ResourceSchema] = Field(default=ResourceSchema, description="专有属性的校验模型类")
+
+    def validate_resource(self, resource: Resource) -> Resource:
+        """
+        核对类型并严格校验属性，不改变原始候选。
+
+        :param resource: 搜索源提供的候选
+        :return: 具有默认属性值的独立候选
+        :raises ValueError: 类型不匹配或属性不符合声明
+        """
+        candidate = Resource.model_validate(resource)
+        if candidate.type_id != self.type_id:
+            raise ValueError("候选与声明的资源类型不一致")
+        attributes = self.attributes.model_validate(candidate.attributes, strict=True, extra="forbid")
+        return candidate.model_copy(update={"attributes": attributes.model_dump(mode="json", by_alias=True)})
+
+
+class AcquisitionRequest(_Contract):
+    """
+    一次经宿主授权的资源获取请求。重试时复用请求标识，获取方据此避免重复交付。
+    """
+
+    request_id: _Text = Field(..., description="宿主分配的本次请求幂等标识")
+    resource: Resource = Field(..., description="宿主已按类型声明校验的资源候选")
+
+
+class AcquisitionStatus(StrEnum):
+    """
+    获取方对本次提交的回执，不代表宿主已完成整理或订阅。
+    """
+
+    # 异步任务已受理，后续按任务标识查询。
+    ACCEPTED = "accepted"
+    # 文件已交付宿主暂存区，等待宿主核实。
+    COMPLETED = "completed"
+    # 获取失败，不应计入订阅进度。
+    FAILED = "failed"
+
+
+class AcquisitionResult(_Contract):
+    """
+    获取回执。受理、完成、失败分别只允许返回任务编号、暂存文件、错误信息。
+
+    路径只做语法检查。宿主整理前仍须检查真实文件、符号链接及暂存区边界。
+    """
+
+    status: AcquisitionStatus = Field(..., strict=False, description="获取方报告的受理、完成或失败状态")
+    task_id: Optional[_Text] = Field(default=None, description="异步受理时返回的真实任务标识")
+    files: tuple[_Text, ...] = Field(default=(), description="交付文件相对本次暂存目录的路径，使用正斜线分隔")
+    error: Optional[_Text] = Field(default=None, description="失败时展示的脱敏原因")
+
+    @model_validator(mode="after")
+    def _check_result(self) -> Self:
+        """
+        检查状态和载荷一一对应。禁止重复文件、绝对路径、盘符、网址及目录跳转。
+        """
+        supplied = (self.task_id is not None, bool(self.files), self.error is not None)
+        expected = (
+            self.status == AcquisitionStatus.ACCEPTED,
+            self.status == AcquisitionStatus.COMPLETED,
+            self.status == AcquisitionStatus.FAILED,
+        )
+        if supplied != expected:
+            raise ValueError("获取回执与状态不一致")
+        if len(self.files) != len(set(self.files)):
+            raise ValueError("交付文件不能重复")
+        for path in self.files:
+            if ":" in path or "\\" in path or any(part in {"", ".", ".."} for part in path.split("/")):
+                raise ValueError("交付文件必须使用暂存区内的相对路径")
+        return self
+
+
+@runtime_checkable
+class ResourceSource(Protocol):
+    """
+    搜索源异步检索资源，仅提供候选，不写入媒体库。
+    """
+
+    @property
+    def source_id(self) -> str:
+        """
+        :return: 搜索源的全局稳定标识
+        """
+        ...
+
+    @property
+    def type_ids(self) -> tuple[str, ...]:
+        """
+        :return: 此来源可以提供的资源类型标识
+        """
+        ...
+
+    async def search(self, request: SearchRequest) -> Sequence[Resource]:
+        """
+        按请求检索本来源的候选。
+
+        :param request: 关键词及已知的媒体、季集信息
+        :return: 标有本来源和已声明类型的候选，未命中时为空序列
+        """
+        ...
+
+
+@runtime_checkable
+class AcquisitionProvider(Protocol):
+    """
+    按已声明的获取方式交付资源，宿主负责授权、整理和订阅状态。
+    """
+
+    @property
+    def provider_id(self) -> str:
+        """
+        :return: 获取方的全局稳定标识
+        """
+        ...
+
+    @property
+    def type_ids(self) -> tuple[str, ...]:
+        """
+        :return: 此获取方支持的资源类型标识
+        """
+        ...
+
+    async def acquire(self, request: AcquisitionRequest) -> AcquisitionResult:
+        """
+        处理已授权的获取请求，同一请求重试不得重复创建任务或文件。
+
+        :param request: 资源候选及宿主分配的请求标识
+        :return: 异步任务受理、文件交付或失败回执
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceCapabilities:
+    """
+    一个插件或内置模块提供的资源能力声明，空元组表示未提供此项能力。
+
+    :param types: 此扩展定义的资源类型
+    :param sources: 可提供候选的搜索源
+    :param providers: 可交付资源的获取方
+    """
+
+    types: tuple[ResourceType, ...] = ()
+    sources: tuple[ResourceSource, ...] = ()
+    providers: tuple[AcquisitionProvider, ...] = ()

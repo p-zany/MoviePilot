@@ -6,6 +6,10 @@ MoviePilot V3 backend.
 
 ## Core Direction
 
+Resource capability models and protocols belong to `app/domain/resources.py`.
+`app/sdk/resources.py` only re-exports the public contract. The plugin runtime
+owns declaration validation, registration and removal. See [RFC 0001](../rfcs/0001-resource-providers.md).
+
 ```text
 Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/agent, app/workflow, app/doctor)
     -> Application & Use-Case Orchestration (app/application, app/chain)

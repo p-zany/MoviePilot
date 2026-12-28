@@ -32,6 +32,7 @@ from app.runtime.extensions.plugin.monitor import PluginMonitorController
 from app.runtime.extensions.plugin.paths import PluginPathResolver
 from app.runtime.extensions.plugin.projection import PluginProjection
 from app.runtime.extensions.plugin.registry import PluginRegistry
+from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.runtime.extensions.plugin.storage import (
     PluginConfigStore,
     PluginInstanceDirectory,
@@ -159,6 +160,7 @@ class PluginRuntime:
     :param log_level: 插件实例日志等级控制
     :param default_target: 插件默认调用目标控制
     :param projection: 插件运行信息展示投影
+    :param resources: 插件资源能力注册表
     :param classification: 插件媒体分类来源注册表
     :param recent_local_sync: 各插件最近一次本地同步的时间记录
     :param system: 取得已注入系统服务的工厂
@@ -184,6 +186,7 @@ class PluginRuntime:
     log_level: PluginLogLevelControl
     default_target: PluginDefaultTargetControl
     projection: PluginProjection
+    resources: ResourceRegistry
     classification: PluginClassificationRegistry
     recent_local_sync: dict[str, float]
     system: Callable[[], PluginSystemServices]
@@ -226,6 +229,7 @@ def build_plugin_runtime(
         log=environment.logger,
     )
     tools = PluginToolCatalog(max_attempts=tool_build_max_attempts)
+    resources = ResourceRegistry()
     classification = PluginClassificationRegistry(environment.logger)
 
     def refresh_classification(plugin_id: str, instance: Any) -> None:
@@ -297,6 +301,7 @@ def build_plugin_runtime(
         database=environment.database,
         log=environment.logger,
         event_sender=eventmanager.send_event,
+        resources=resources,
         refresh_classification=refresh_classification,
         remove_classification=classification.remove,
         gil_fallback_recorder=registry.mark_gil_fallback,
@@ -539,6 +544,7 @@ def build_plugin_runtime(
         log_level=log_level,
         default_target=default_target,
         projection=projection,
+        resources=resources,
         classification=classification,
         recent_local_sync=recent_local_sync,
         system=environment.system,

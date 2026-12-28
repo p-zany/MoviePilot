@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Optional, ParamSpec, TypeVar, cast
 
+from app.runtime.extensions.plugin.contracts import supports_plugin_hook
 from app.runtime.extensions.plugin.database import PluginDatabase
 from app.runtime.extensions.plugin.gate import PluginLifecycleGate
 from app.runtime.extensions.plugin.gil import (
@@ -18,6 +19,7 @@ from app.runtime.extensions.plugin.gil import (
     attribute_gil_fallback,
     ignore_gil_fallback,
 )
+from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.runtime.log import bind_plugin_instance
 from app.runtime.observability import record_metric
 from app.schemas.plugin import PluginLifecycleActivity, PluginRuntimeStatus
@@ -90,6 +92,7 @@ class PluginLifecycle:
         database: Callable[[], PluginDatabase],
         log: Any,
         event_sender: Callable[..., Any],
+        resources: ResourceRegistry | None = None,
         refresh_classification: Callable[[str, Any], None] | None = None,
         remove_classification: Callable[[str], None] | None = None,
         gil_fallback_recorder: GilFallbackRecorder = ignore_gil_fallback,
@@ -113,6 +116,7 @@ class PluginLifecycle:
         self._database = database
         self._logger = log
         self._event_sender = event_sender
+        self._resources = resources if resources is not None else ResourceRegistry()
         self._refresh_classification = refresh_classification or (
             lambda _plugin_id, _instance: None
         )
@@ -194,14 +198,14 @@ class PluginLifecycle:
                     continue
                 try:
                     if not self._auth_checker(plugin):
-                        self._remove_classification(current_id)
+                        self._remove_declarations(current_id)
                         if current_id in self._classes:
                             self._classes[current_id] = plugin
                         status = PluginRuntimeStatus.BLOCKED_BY_POLICY
                         self._runtime_status_writer(plugin_id or current_id, status)
                         results[plugin_id or current_id] = status
                         continue
-                    self._remove_classification(current_id)
+                    self._remove_declarations(current_id)
                     self._classes[current_id] = plugin
                     # 插件在 init_plugin 里才导入原生扩展时，回退发生在这里
                     with bind_plugin_instance(current_id), attribute_gil_fallback(
@@ -218,9 +222,9 @@ class PluginLifecycle:
                     with self._gate.hold("start", current_id, "get_state"):
                         enabled = bool(instance.get_state())
                     if enabled:
-                        self._refresh_classification_safely(current_id, instance)
+                        self._refresh_declarations_safely(current_id, instance)
                     else:
-                        self._remove_classification(current_id)
+                        self._remove_declarations(current_id)
                     self._quiesced_hooks.pop(current_id, None)
                     self._running[current_id] = instance
                     self._logger.info(
@@ -233,9 +237,9 @@ class PluginLifecycle:
                     status = PluginRuntimeStatus.ACTIVE
                     self._runtime_status_writer(plugin_id or current_id, status)
                     results[plugin_id or current_id] = status
-                # 单个插件初始化失败必须隔离，撤销其分类声明并登记错误状态。
+                # 单个插件初始化失败必须隔离，撤销其扩展声明并登记错误状态。
                 except Exception as error:  # noqa: BLE001
-                    self._remove_classification(current_id)
+                    self._remove_declarations(current_id)
                     status = PluginRuntimeStatus.LOAD_FAILED
                     self._runtime_status_writer(plugin_id or current_id, status)
                     results[plugin_id or current_id] = status
@@ -247,7 +251,7 @@ class PluginLifecycle:
                 result_id.casefold() == plugin_id.casefold()
                 for result_id in results
             ):
-                self._remove_classification(plugin_id)
+                self._remove_declarations(plugin_id)
                 # 装载结果为空有两种原因：载荷声明与当前运行时不兼容被加载器跳过，
                 # 或者真的导入失败。前者在卡片上要说明不支持，不能报成加载失败。
                 status = (
@@ -323,32 +327,39 @@ class PluginLifecycle:
                 return
             with self._gate.hold("initialize", plugin_id, "get_state"):
                 was_enabled = bool(plugin.get_state())
-            self._remove_classification(plugin_id)
+            self._remove_declarations(plugin_id)
             try:
                 with bind_plugin_instance(plugin_id), self._gate.hold("initialize", plugin_id, "init_plugin"):
                     plugin.init_plugin(config)
                 with self._gate.hold("initialize", plugin_id, "get_state"):
                     enabled = bool(plugin.get_state())
                 if enabled:
-                    self._refresh_classification_safely(plugin_id, plugin)
+                    self._refresh_declarations_safely(plugin_id, plugin)
                     self._enable_events(type(plugin))
                 else:
-                    self._remove_classification(plugin_id)
+                    self._remove_declarations(plugin_id)
                     self._disable_events(type(plugin))
             except Exception:
-                self._remove_classification(plugin_id)
+                self._remove_declarations(plugin_id)
                 raise
             self._clear_tools()
             if enabled != was_enabled:
                 self._enabled_state_recorder(plugin_id)
 
-    def _refresh_classification_safely(
+    def _remove_declarations(self, plugin_id: str) -> None:
+        """
+        移除插件分类与资源声明，避免调用已失效的插件实例。
+        """
+        self._resources.remove(plugin_id)
+        self._remove_classification(plugin_id)
+
+    def _refresh_declarations_safely(
         self,
         plugin_id: str,
         instance: Any,
     ) -> None:
         """
-        隔离可选分类声明故障，并确保无效声明不会保留旧注册。
+        分别隔离可选声明故障，单项无效时保留其它能力。
         """
         try:
             self._refresh_classification(plugin_id, instance)
@@ -357,6 +368,17 @@ class PluginLifecycle:
             self._remove_classification(plugin_id)
             self._logger.warning(
                 f"插件 {plugin_id} 的分类扩展声明无效，已忽略：{error}"
+            )
+        try:
+            if supports_plugin_hook(instance, "get_capabilities"):
+                capabilities = instance.get_capabilities()
+                if capabilities is not None:
+                    self._resources.replace(plugin_id, capabilities)
+        # 不记录插件异常正文，避免泄露声明中的私有参数。
+        except Exception as error:  # noqa: BLE001
+            self._resources.remove(plugin_id)
+            self._logger.warning(
+                f"插件 {plugin_id} 的资源能力声明无效，已忽略：{type(error).__name__}"
             )
 
     @observe_plugin_lifecycle("stop")
@@ -435,6 +457,7 @@ class PluginLifecycle:
         all_converged = True
         for current_id, plugin in plugins.items():
             completed = self._quiesced_hooks.setdefault(current_id, set())
+            self._resources.remove(current_id)
             if self._EVENT_HANDLERS_QUIESCED in completed:
                 continue
             try:
@@ -526,7 +549,7 @@ class PluginLifecycle:
                 self._clear_modules(plugin_id)
                 self._clear_tools()
                 for current_id in plugins:
-                    self._remove_classification(current_id)
+                    self._remove_declarations(current_id)
             # 保留实例所有权供后续重试
             except Exception as error:  # noqa: BLE001
                 self._logger.warning(f"卸载插件运行实例时发生错误: {error}")

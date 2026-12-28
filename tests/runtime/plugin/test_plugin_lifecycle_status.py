@@ -4,8 +4,10 @@
 
 from unittest.mock import MagicMock
 
+from app.domain.resources import ResourceCapabilities, ResourceType
 from app.runtime.extensions.plugin.database import PluginDatabase
 from app.runtime.extensions.plugin.lifecycle import PluginLifecycle
+from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.schemas.plugin import PluginRuntimeStatus
 
 
@@ -41,6 +43,7 @@ def _lifecycle(
     *,
     plugins,
     auth=True,
+    resources=None,
     refresh_classification=None,
     remove_classification=None,
     enable_events=None,
@@ -69,6 +72,7 @@ def _lifecycle(
         database=lambda: PluginDatabase(),
         log=log or MagicMock(),
         event_sender=MagicMock(),
+        resources=resources,
         refresh_classification=refresh_classification,
         remove_classification=remove_classification,
     )
@@ -594,3 +598,89 @@ def test_legacy_reload_stops_after_old_instance_hook_failure():
     assert len(instances) == 1
     stop_service.assert_called_once_with()
     lifecycle._event_sender.assert_not_called()
+
+
+def test_resources_follow_enablement_reload_and_quiesce() -> None:
+    """
+    资源能力只在启用时可见，重载后指向新实例，停机钩子执行前已经撤销。
+    """
+    registry = ResourceRegistry()
+    stopped = []
+
+    class DemoPlugin:
+        """
+        以当前实例的声明对象区分不同的加载代次。
+        """
+
+        plugin_name = "演示插件"
+        plugin_version = "1"
+        enabled = True
+
+        def init_plugin(self, config):
+            """
+            根据配置开关和新名称重建本次声明。
+            """
+            self.enabled = config.get("enabled", True)
+            self.item = ResourceType(type_id="demo.video", name=config.get("name", "视频"))
+
+        def get_state(self):
+            """
+            返回当前启用位。
+            """
+            return self.enabled
+
+        def get_capabilities(self):
+            """
+            返回本代声明；停用时不得调用。
+            """
+            assert self.enabled
+            return ResourceCapabilities(types=(self.item,))
+
+        def stop_service(self):
+            """
+            记录停止服务时尚可见的资源声明。
+            """
+            stopped.append(registry.get_type("demo.video"))
+
+    lifecycle, _, running, _ = _lifecycle(plugins=[DemoPlugin], resources=registry)
+    lifecycle.start("DemoPlugin")
+    initial = running["DemoPlugin"]
+    assert registry.get_type("demo.video") == initial.item
+    lifecycle.initialize("DemoPlugin", {"enabled": False})
+    assert registry.get_type("demo.video") is None
+    lifecycle.initialize("DemoPlugin", {"name": "新名称"})
+    assert registry.get_type("demo.video").name == "新名称"
+    assert lifecycle.reload("DemoPlugin", "reload") is PluginRuntimeStatus.ACTIVE
+    assert running["DemoPlugin"] is not initial
+    assert registry.get_type("demo.video").name == "视频"
+    assert lifecycle.stop("demoplugin") is None
+    assert stopped == [None, None]
+    assert registry.get_type("demo.video") is None
+
+
+def test_resource_declaration_failure_isolated_and_clears_old_registration() -> None:
+    """
+    配置重读时不保留已失效的声明，也不把钩子的私有错误写入日志。
+    """
+    registry = ResourceRegistry()
+    plugin = _plugin_class()
+    log = MagicMock()
+
+    def broken():
+        """
+        模拟插件在读取配置时引发异常。
+        """
+        raise RuntimeError("private value")
+
+    plugin.get_capabilities = staticmethod(
+        lambda: ResourceCapabilities(types=(ResourceType(type_id="demo.video", name="视频"),))
+    )
+    lifecycle, _, _, statuses = _lifecycle(plugins=[plugin], resources=registry, log=log)
+    lifecycle.start("DemoPlugin")
+    assert registry.get_type("demo.video") is not None
+    plugin.get_capabilities = staticmethod(broken)
+    lifecycle.initialize("DemoPlugin", {})
+    assert registry.get_type("demo.video") is None
+    assert statuses["DemoPlugin"] is PluginRuntimeStatus.ACTIVE
+    assert "RuntimeError" in log.warning.call_args.args[0]
+    assert "private value" not in log.warning.call_args.args[0]
