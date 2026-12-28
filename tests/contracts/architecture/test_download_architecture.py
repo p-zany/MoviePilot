@@ -47,8 +47,10 @@ def test_download_monolith_is_retired_and_package_owners_are_complete() -> None:
     assert not (CHAIN_ROOT / "download.py").exists()
     assert {path.name for path in DOWNLOAD_PACKAGE.glob("*.py")} == {
         "__init__.py",
+        "acquisition.py",
         "batch.py",
         "contract.py",
+        "delivery.py",
         "existence.py",
         "facade.py",
         "failure.py",

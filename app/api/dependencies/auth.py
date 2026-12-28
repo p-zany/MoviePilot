@@ -5,11 +5,11 @@
 from collections.abc import Callable
 from typing import Any, cast
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Security
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import oauth2_scheme_manual_error, verify_resource_token, verify_token
 from app.api.context import get_async_session, get_host_runtime, get_sync_session
 from app.application.security.auth import (
     AuthConfigRepository,
@@ -398,4 +398,29 @@ async def get_current_active_superuser_async(
     """
     if not current_user.is_superuser:
         raise HTTPException(status_code=403, detail="用户权限不足")
+    return current_user
+
+
+async def get_current_web_superuser_async(
+    current_user: Any = Depends(get_current_active_superuser_async),
+    token: _SchemaTokenPayload = Depends(verify_token),
+    bearer: str | None = Security(oauth2_scheme_manual_error),
+) -> Any:
+    """
+    只允许网页管理员以本人登录令牌执行操作，排除固定凭据回退和渠道、Agent 代办。
+
+    :param current_user: 已核实账号存在、启用且仍为超级管理员的用户
+    :param token: 宿主已验签并复核账号的身份载荷
+    :param bearer: 主认证依赖使用的同一份网页访问令牌
+    :return: 有不可变账号归属的登录管理员
+    :raises HTTPException: 非本人登录的管理员令牌拒绝访问
+    """
+    if (
+        not bearer or token.purpose != "authentication" or token.sub != current_user.id
+        or not token.super_user or not current_user.is_superuser or not getattr(current_user, "notification_identity", None)
+        or getattr(current_user, "authorization_id", None)
+        or any((token.agent_channel, token.agent_channel_user, token.agent_authorization_id,
+                token.agent_operation, token.agent_method, token.agent_path))
+    ):
+        raise HTTPException(status_code=403, detail="请使用管理员账号登录后提交资源")
     return current_user

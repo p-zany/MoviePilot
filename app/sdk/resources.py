@@ -14,6 +14,7 @@ from app.domain.resources import (
     ResourceSource,
     ResourceType,
     SearchRequest,
+    StagedAcquisitionProvider,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "ResourceSource",
     "ResourceType",
     "SearchRequest",
+    "StagedAcquisitionProvider",
 ]

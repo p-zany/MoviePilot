@@ -6,6 +6,7 @@ from enum import Enum as _Enum
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+from pydantic import ConfigDict as _ConfigDict
 from pydantic import model_validator as _model_validator
 
 from app.schemas.types import MediaSource as _MediaSource
@@ -205,6 +206,21 @@ class DownloadDirectory(BaseModel):
     media_type: Optional[str] = Field(default=None, description="适用媒体类型")
     media_category: Optional[str] = Field(default=None, description="适用媒体分类")
     media_category_id: Optional[str] = Field(default=None, description="适用媒体分类稳定 ID")
+
+
+class ResourceDownloadRequest(BaseModel):
+    """
+    选择本人最近一次电影详情搜索中的一个版本。只允许回传身份，不接受路径或展示数据。
+    """
+
+    model_config = _ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    type_id: str = Field(min_length=1, max_length=128, description="搜索结果中的资源类型")
+    source_id: str = Field(min_length=1, max_length=128, description="发布候选的搜索源")
+    resource_id: str = Field(min_length=1, max_length=256, description="来源内的稳定资源编号")
+    media_source: Literal["themoviedb"] = Field(description="电影主身份的元数据来源")
+    media_type: Literal["电影"] = Field(description="仅支持单部电影")
+    media_id: str = Field(pattern=r"^[1-9][0-9]{0,8}$", description="TMDb 电影编号")
 
 
 class DownloadAddedData(BaseModel):

@@ -105,6 +105,7 @@ def _project_history(record: object) -> DownloadHistorySnapshot:
         classification_source=getattr(record, "classification_source", None),
         episode_group=getattr(record, "episode_group", None),
         custom_words=getattr(record, "custom_words", None),
+        owner_identity=getattr(record, "owner_identity", None),
     )
 
 
@@ -419,10 +420,13 @@ class SessionDownloadHistoryRepository:
             raise RuntimeError("下载历史同步删除需要 Session")
         DownloadHistoryOper(self._session).stage_delete_history(history_id)
 
-    def stage_delete_file_by_fullpath(self, fullpath: str) -> None:
+    def stage_delete_file_by_fullpath(self, fullpath: str, *, download_hash: Optional[str] = None) -> None:
         """
         在请求同步 Session 内暂存下载文件失效状态。
+
+        :param fullpath: 下载文件的完整路径
+        :param download_hash: 需要同时匹配的任务标识，默认只按路径匹配
         """
         if not isinstance(self._session, Session):
             raise RuntimeError("下载文件同步变更需要 Session")
-        DownloadHistoryOper(self._session).stage_delete_file_by_fullpath(fullpath)
+        DownloadHistoryOper(self._session).stage_delete_file_by_fullpath(fullpath, download_hash=download_hash)

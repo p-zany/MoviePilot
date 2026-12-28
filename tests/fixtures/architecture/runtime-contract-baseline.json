@@ -12007,6 +12007,11 @@
         "kind": "import",
         "name": "SearchRequest",
         "target": "app.domain.resources.SearchRequest"
+      },
+      {
+        "kind": "import",
+        "name": "StagedAcquisitionProvider",
+        "target": "app.domain.resources.StagedAcquisitionProvider"
       }
     ],
     "app.sdk.scheduler": [

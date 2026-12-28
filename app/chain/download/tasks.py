@@ -130,7 +130,8 @@ class DownloadTaskOwner(_DownloadOwnerBase):
             return
         event_data = event.event_data if isinstance(event.event_data, dict) else {}
         hash_str = event_data.get("hash")
-        if not hash_str:
+        # 资源交付键只关联本地历史，不能作为种子任务发给下载器。
+        if not hash_str or (isinstance(hash_str, str) and hash_str.startswith("resource:")):
             return
         logger.warn(f"检测到下载源文件被删除，删除下载任务（不含文件）：{hash_str}")
         torrents: List[_SchemaDownloaderTorrent] = self.list_torrents(hashs=[hash_str]) or []

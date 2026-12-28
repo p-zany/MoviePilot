@@ -11,6 +11,7 @@ from fastapi import Body, Depends, HTTPException
 
 from app.api.dependencies.auth import (
     get_current_download_viewer,
+    get_current_web_superuser_async,
     require_web_operation,
     require_web_operation_async,
 )
@@ -37,6 +38,7 @@ from app.application.site.query import (
     get_configured_site_query_service,
 )
 from app.chain.download import DownloadChain
+from app.chain.download.acquisition import acquire_resource
 from app.chain.download.submission import convert_download_identity_to_tmdb
 from app.chain.media import MediaChain
 from app.domain.authorization import has_web_permission
@@ -56,6 +58,7 @@ from app.schemas.download import DownloadSourceClassificationData as _SchemaDown
 from app.schemas.download import DownloadSourceClassificationRequest as _SchemaDownloadSourceClassificationRequest
 from app.schemas.download import DownloadTaskUpdateData as _SchemaDownloadTaskUpdateData
 from app.schemas.download import DownloadTaskUpdateRequest as _SchemaDownloadTaskUpdateRequest
+from app.schemas.download import ResourceDownloadRequest as _SchemaResourceDownloadRequest
 from app.schemas.download import SubtitleDownloadData as _SchemaSubtitleDownloadData
 from app.schemas.file import FileURI as _SchemaFileURI
 from app.schemas.media import normalize_media_source, resolve_media_identity
@@ -457,6 +460,29 @@ def download(
     if not did:
         return _SchemaResponse(success=False, message="任务添加失败")
     return _SchemaResponse(success=True, data={"download_id": did})
+
+
+@router.post(
+    "/resource",
+    summary="获取搜索结果中的电影资源",
+    response_model=_SchemaResponse[_SchemaDownloadAddedData],
+)
+async def download_resource(
+    selection: _SchemaResourceDownloadRequest,
+    current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
+) -> Any:
+    """
+    仅允许本人登录的网页管理员提交电影候选。
+
+    :param selection: 由资源身份和电影身份组成的选择
+    :param current_user: 宿主按当前账号状态核实的管理员
+    :return: 核实交付后返回可关联下载历史的编号，失败不返回文件或插件异常
+    """
+    with _download_request_scope(current_user, "download.add"):
+        download_id = await acquire_resource(selection, user_id=current_user.id)
+    if not download_id:
+        return _SchemaResponse(success=False, message="未完成资源交付，请检查来源和媒体库配置，重新搜索后重试")
+    return _SchemaResponse(success=True, data=_SchemaDownloadAddedData(download_id=download_id))
 
 
 @router.post(

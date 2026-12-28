@@ -177,6 +177,7 @@ def test_download_file_deleted_removes_task_from_each_matching_downloader() -> N
     [
         (None, False),
         (Event(EventType.DownloadFileDeleted, {"src": "/downloads/demo.mkv"}), False),
+        (Event(EventType.DownloadFileDeleted, {"hash": "resource:" + "a" * 64}), False),
         (Event(EventType.DownloadFileDeleted, {"hash": "missing-hash"}), True),
     ],
 )

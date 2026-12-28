@@ -714,6 +714,9 @@ class TransferSettlementOwner(_TransferOwnerBase):
         mounted_filesystem_cache: Dict[Path, bool] = {}
         processed_hashes = set()
         for t in tasks:
+            # 从历史重新整理的本地资源没有下载器任务，不参加移动后的清种。
+            if t.download_hash and t.download_hash.startswith("resource:"):
+                continue
             if t.download_hash and t.download_hash not in processed_hashes:
                 # 检查该种子的所有任务（跨作业）是否都已成功
                 if self.jobview.is_torrent_success(t.download_hash):
@@ -853,6 +856,7 @@ class TransferSettlementOwner(_TransferOwnerBase):
         if (
                 not history_exists
                 or not download_hash
+                or download_hash.startswith("resource:")
                 or not self.jobview.is_torrent_success(download_hash)
         ):
             return

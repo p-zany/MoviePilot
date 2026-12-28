@@ -84,7 +84,7 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
     first = _source(
         "first",
         *(video.model_copy(update={"resource_id": f"invalid-{i}", **data}) for i, data in enumerate(bad)),
-        video,
+        video.model_copy(update={"registration_id": "forged"}),
         video.model_copy(update={"title": "重复"}), video.model_copy(update={"resource_id": "two"}),
     )
     second = _source("second", video.model_copy(update={"source_id": "second"}))
@@ -95,6 +95,7 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
     assert [(item.source_id, item.resource_id) for item in items] == [
         ("first", "one"), ("first", "two"), ("second", "one"),
     ]
+    assert items[0].registration_id == registry.source_snapshot()[0].registration_id
     assert all(item.title == video.title and item.media_id == "123" for item in items)
     assert all(item.attributes == {"channel": "资料馆", "verified": False, "labels": []} for item in items)
 

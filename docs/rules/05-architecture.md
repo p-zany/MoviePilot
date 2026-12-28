@@ -10,7 +10,9 @@ Resource capability models and protocols belong to `app/domain/resources.py`.
 `app/sdk/resources.py` only re-exports the public contract. The plugin runtime
 owns declaration validation, registration and removal. The search chain in
 `app/chain/search/resources.py` projects built-in BT candidates and dispatches
-requests to active sources. Keep plugin objects out of public contexts and caches.
+requests to active sources. The download chain owns staged resource dispatch in
+`app/chain/download/acquisition.py` and verifies files, transfers and history in
+`app/chain/download/delivery.py`. Keep plugin objects out of public contexts and caches.
 See [RFC 0001](../rfcs/0001-resource-providers.md).
 
 ```text

@@ -509,6 +509,7 @@ SCHEMA_EXPORTS = {
     'ResourceDownloadEventData': ('app.schemas.event', 'ResourceDownloadEventData'),
     'ResourceDownloadInputContractData': ('app.schemas.event', 'ResourceDownloadInputContractData'),
     'ResourceDownloadOutputContractData': ('app.schemas.event', 'ResourceDownloadOutputContractData'),
+    'ResourceDownloadRequest': ('app.schemas.download', 'ResourceDownloadRequest'),
     'ResourceSelectionContractData': ('app.schemas.event', 'ResourceSelectionContractData'),
     'ResourceSelectionEventData': ('app.schemas.event', 'ResourceSelectionEventData'),
     'ResourceSelectionInputContractData': ('app.schemas.event', 'ResourceSelectionInputContractData'),

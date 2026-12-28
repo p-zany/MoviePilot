@@ -116,6 +116,10 @@ class Resource(_MediaSelection):
     duration_seconds: Optional[PositiveInt] = Field(default=None, description="时长，单位为秒，未知时留空")
     resolution: Optional[_Text] = Field(default=None, description="画面分辨率，例如 1080p，未知时留空")
     attributes: dict[str, JsonData] = Field(default_factory=dict, description="由资源类型声明约束的扩展属性")
+    registration_id: Optional[_Text] = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="宿主写入的来源注册批次，重载后须重新检索，不能作为授权凭据",
+    )
 
 
 class ResourceType(_Contract):
@@ -151,6 +155,7 @@ class AcquisitionRequest(_Contract):
 
     request_id: _Text = Field(..., description="宿主分配的本次请求幂等标识")
     resource: Resource = Field(..., description="宿主已按类型声明校验的资源候选")
+    staging_dir: Optional[_Text] = Field(default=None, description="宿主仅为本次同步交付分配的私有暂存目录")
 
 
 class AcquisitionStatus(StrEnum):
@@ -255,6 +260,30 @@ class AcquisitionProvider(Protocol):
 
         :param request: 资源候选及宿主分配的请求标识
         :return: 异步任务受理、文件交付或失败回执
+        """
+        ...
+
+
+@runtime_checkable
+class StagedAcquisitionProvider(AcquisitionProvider, Protocol):
+    """
+    同步交付文件的获取方。插件只写私有暂存目录，宿主核对文件和历史后通知结算。
+    """
+
+    @property
+    def library_root(self) -> str:
+        """
+        :return: 插件已配置的本地媒体库绝对路径，不得从候选或请求展示字段读取
+        """
+        ...
+
+    async def finalize(self, request: AcquisitionRequest, *, committed: bool) -> None:
+        """
+        结束一次交付。失败时只释放本次未提交状态，不得撤销既有播放凭据。
+
+        :param request: 同一次获取请求，重复提交时请求标识不变
+        :param committed: 宿主已核实文件及历史，可提交播放绑定
+        :raises Exception: 持久化失败时通知宿主，本次不能报告成功
         """
         ...
 

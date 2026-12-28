@@ -135,6 +135,7 @@ class DownloadHistorySnapshot:
     :param classification_source: 当次最终分类的依据来源
     :param episode_group: 当前媒体使用的剧集组标识
     :param custom_words: 该任务专用的自定义识别词
+    :param owner_identity: 仅供宿主核实记录归属的稳定账号标识，不投影到公开接口
     """
 
     id: int
@@ -166,6 +167,7 @@ class DownloadHistorySnapshot:
     classification_source: Optional[str] = None
     episode_group: Optional[str] = None
     custom_words: Optional[str] = None
+    owner_identity: Optional[str] = None
 
     def __post_init__(self) -> None:
         """

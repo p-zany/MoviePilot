@@ -845,7 +845,8 @@ flowchart LR
 
 资源扩展的模型、声明校验与插件启停约定见 [RFC 0001](rfcs/0001-resource-providers.md)。
 [搜索调度](../app/chain/search/resources.py)负责将过滤后的 BT 候选与已注册搜索源的候选合并。
-非 BT 资源只提供展示信息，原有下载器和订阅仍使用既有种子流程。
+[资源获取](../app/chain/download/acquisition.py)核对网页管理员和搜索快照对应的候选，
+[文件交付](../app/chain/download/delivery.py)复用电影识别、整理和历史。原有下载器和订阅仍使用既有种子流程。
 
 ### 10.2 当前架构快照
 
@@ -854,8 +855,8 @@ flowchart LR
 
 | 指标 | 当前值 |
 |---|---:|
-| Python 模块 | 1,298 |
-| 内部导入边 | 11,754 |
+| Python 模块 | 1,300 |
+| 内部导入边 | 11,790 |
 | 非平凡 SCC | 1（29 个模块的 TMDB vendor 精确 containment） |
 | Application / Chain 具体 Adapter 直连 | 0 / 0 |
 | Direct egress | 52（精确 policy 准入，Application / Chain 均为 0；本知识 Adapter 仍复用宿主 HTTP 层） |

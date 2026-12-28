@@ -42,6 +42,7 @@ from app.api.endpoints import subscribe as subscribe_endpoint
 from app.api.endpoints import system as system_endpoint
 from app.api.endpoints import transfer as transfer_endpoint
 from app.api.endpoints import user as user_endpoint
+from app.application.history import get_download_owner
 from app.application.security.token import decode_access_token
 from app.schemas.site import Site
 from app.schemas.token import TokenPayload
@@ -771,3 +772,49 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert response.message == ""
     assert not hasattr(response, "message_i18n")
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
+
+
+def test_resource_download_requires_personal_admin_token_and_identity_only(permission_api, monkeypatch):
+    """
+    固定凭据和渠道令牌不能代办，正文只允许六个身份字段，记录归属来自服务端。
+    """
+    client, user, _ = permission_api
+    user.notification_identity = "account-owner"
+    user.permissions = {"manage": True, "download": True}
+    payload = TokenPayload(sub=user.id, purpose="authentication", super_user=True)
+    client.app.dependency_overrides[verify_token] = lambda: payload
+    headers = {"Authorization": "Bearer fixture"}
+    path = "/download/resource"
+    body = {
+        "source_id": "demo", "type_id": "demo.video", "resource_id": "first",
+        "media_source": "themoviedb", "media_type": "电影", "media_id": "123",
+    }
+
+    async def acquire(selection, *, user_id):
+        """
+        只将授权账号和身份传到获取链，不允许伪造账号标识。
+        """
+        assert user_id == user.id and get_download_owner() == user.notification_identity
+        assert selection.model_dump() == body
+        return "resource:demo"
+
+    operation = AsyncMock(side_effect=acquire)
+    monkeypatch.setattr(download_endpoint, "acquire_resource", operation)
+    assert client.post(path, headers=headers, json=body).status_code == 403
+    user.is_superuser = True
+    assert client.post(path, json=body).status_code == 403
+    for change in ({"agent_channel": "channel"}, {"sub": 999}, {"purpose": "resource"}, {"super_user": False}):
+        client.app.dependency_overrides[verify_token] = lambda change=change: payload.model_copy(update=change)
+        assert client.post(path, headers=headers, json=body).status_code == 403
+    client.app.dependency_overrides[verify_token] = lambda: payload
+    for extra in (
+        {"title": "fake"}, {"staging_dir": "/tmp"}, {"user_id": 1}, {"registration_id": "fake"},
+        {"resource": body}, {"media_type": "电视剧"}, {"media_source": "douban"}, {"media_id": 123},
+    ):
+        assert client.post(path, headers=headers, json={**body, **extra}).status_code == 422
+    operation.assert_not_awaited()
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 200
+    assert response.json()["data"] == {"download_id": "resource:demo", "requires_confirmation": False}
+    operation.assert_awaited_once()
+    assert get_download_owner() is None

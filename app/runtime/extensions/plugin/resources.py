@@ -9,6 +9,8 @@ import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Optional
+from uuid import uuid4
 
 from app.domain.resources import (
     BUILTIN_BT_SOURCE_ID,
@@ -17,6 +19,7 @@ from app.domain.resources import (
     ResourceCapabilities,
     ResourceSource,
     ResourceType,
+    StagedAcquisitionProvider,
     is_resource_identifier,
 )
 
@@ -55,12 +58,14 @@ class RegisteredSource:
     :param source_id: 注册时校验过的稳定来源标识
     :param source: 只在注册表锁外调用的异步搜索源
     :param types: 此搜索源声明支持的资源类型子集
+    :param registration_id: 由宿主签发的本次来源注册标识，进程重启或重载后更换
     """
 
     plugin_id: str
     source_id: str
     source: ResourceSource
     types: Mapping[str, ResourceType]
+    registration_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass(slots=True)
@@ -71,11 +76,13 @@ class _Declarations:
     :param types: 类型标识到类型声明
     :param sources: 来源标识到搜索源
     :param providers: 获取方式标识到提供者
+    :param by_type: 同批声明中各资源类型支持的获取方式，避免运行时读取已变更的插件属性
     """
 
     types: dict[str, ResourceType] = field(default_factory=dict)
     sources: dict[str, RegisteredSource] = field(default_factory=dict)
     providers: dict[str, AcquisitionProvider] = field(default_factory=dict)
+    by_type: dict[str, list[AcquisitionProvider]] = field(default_factory=dict)
 
     @classmethod
     def build(cls, plugin_id: str, capabilities: ResourceCapabilities) -> _Declarations:
@@ -107,8 +114,11 @@ class _Declarations:
         for provider in capabilities.providers:
             if not isinstance(provider, AcquisitionProvider) or not inspect.iscoroutinefunction(provider.acquire):
                 raise ValueError("资源获取方式必须实现异步获取")
-            _check_types(provider.type_ids, result.types)
+            supported = provider.type_ids
+            _check_types(supported, result.types)
             _insert(result.providers, provider.provider_id, provider)
+            for type_id in supported:
+                result.by_type.setdefault(type_id, []).append(provider)
         return result
 
     def conflicts(self, other: _Declarations) -> bool:
@@ -195,6 +205,26 @@ class ResourceRegistry:
         with self._lock:
             plugin = self._plugins.get(item.plugin_id)
             return plugin is not None and plugin.sources.get(item.source_id) is item
+
+    def staged_provider(self, source: RegisteredSource, type_id: str) -> Optional[StagedAcquisitionProvider]:
+        """
+        只允许同一次注册、来源支持的类型及唯一的同步交付方，存在歧义时拒绝猜测。
+
+        :param source: 本次从注册表取得的来源快照
+        :param type_id: 用户选择且由宿主复核过的类型标识
+        :return: 可执行的交付方，调用前后仍须验证来源有效性
+        """
+        with self._lock:
+            plugin = self._plugins.get(source.plugin_id)
+            if not plugin or plugin.sources.get(source.source_id) is not source or type_id not in source.types:
+                return None
+            providers = plugin.by_type.get(type_id, [])
+            if len(providers) != 1:
+                return None
+            provider = providers[0]
+        if isinstance(provider, StagedAcquisitionProvider) and inspect.iscoroutinefunction(provider.finalize):
+            return provider
+        return None
 
     def get_provider(self, provider_id: str) -> AcquisitionProvider | None:
         """

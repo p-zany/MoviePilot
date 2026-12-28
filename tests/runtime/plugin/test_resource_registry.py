@@ -160,3 +160,38 @@ def test_source_snapshot_tracks_registration_instead_of_plugin_object() -> None:
     assert not registry.is_current(original) and registry.is_current(current)
     registry.remove("Demo")
     assert not registry.has_sources() and not registry.is_current(current)
+
+
+def test_staged_provider_requires_single_supported_provider_and_current_source() -> None:
+    """
+    不把非暂存提供者、同类型的多个提供者或旧注册快照用于交付。
+    """
+    class Staged(_Adapter):
+        """
+        在原示例上增加暂存交付协议。
+        """
+
+        library_root = "/library"
+
+        async def finalize(self, request: AcquisitionRequest, *, committed: bool) -> None:
+            """
+            注册期间不得执行确认。
+            """
+            raise AssertionError(request.request_id)
+
+    registry = ResourceRegistry()
+    registry.replace("Demo", _declarations(_Adapter()))
+    assert registry.staged_provider(registry.source_snapshot()[0], "demo.video") is None
+    provider = Staged()
+    declaration = _declarations(provider)
+    registry.replace("Demo", declaration)
+    first = registry.source_snapshot()[0]
+    assert registry.staged_provider(first, "demo.video") is provider
+    assert registry.staged_provider(first, "other") is None
+    registry.replace("Demo", replace(declaration, providers=(provider, Staged(provider_id="other.file"))))
+    second = registry.source_snapshot()[0]
+    assert first.registration_id != second.registration_id
+    assert registry.staged_provider(first, "demo.video") is None
+    assert registry.staged_provider(second, "demo.video") is None
+    registry.remove("Demo")
+    assert registry.staged_provider(second, "demo.video") is None

@@ -458,3 +458,51 @@ def test_transfer_delete_treats_missing_requested_file_as_completed():
     assert result.source.status == "already_missing"
     assert result.destination.status == "already_missing"
     dependencies["delete_media_file"].assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "success", "history_only", "failure", "missing", "other", "remote", "mismatch", "failed_transfer",
+])
+def test_resource_index_invalidated_only_when_destination_deleted(case):
+    """
+    成功删除本地资源目标时使对应文件索引失效。删除历史、目标缺失或无法确认路径时保留索引。
+    """
+    history = _history()
+    history.status = case != "failed_transfer"
+    history.download_hash = "bt-hash" if case == "other" else "resource:" + "a" * 64
+    history.dest = "/media/movie.strm"
+    history.dest_fileitem = {
+        "storage": "smb" if case == "remote" else "local",
+        "path": history.dest if case != "mismatch" else "/media/other.strm",
+    }
+    command, dependencies = _transfer_command(history=history, delete_result=case != "failure")
+    command._file_exists = Mock(return_value=case != "missing")
+
+    result = command.delete(7, delete_destination=case != "history_only")
+
+    stage = dependencies["download_repository"].stage_delete_file_by_fullpath
+    if case == "success":
+        assert result.destination.status == "deleted"
+        stage.assert_called_once_with(history.dest, download_hash=history.download_hash)
+        dependencies["unit_of_work"].commit.assert_called_once()
+    else:
+        stage.assert_not_called()
+
+
+def test_resource_temporary_source_is_never_removed_from_history():
+    """
+    宿主已释放交付目录，后来重用相同路径的文件绝不能被历史删除或触发种子事件。
+    """
+    history = _history()
+    history.download_hash = "resource:" + "a" * 64
+    command, dependencies = _transfer_command(history=history)
+    command._file_exists = Mock(return_value=True)
+
+    result = command.delete(7, delete_source=True)
+
+    assert result.source.status == "already_missing"
+    assert result.history == "deleted"
+    command._file_exists.assert_not_called()
+    dependencies["delete_media_file"].assert_not_called()
+    dependencies["download_repository"].stage_delete_file_by_fullpath.assert_not_called()
+    dependencies["publish_download_file_deleted"].assert_not_called()

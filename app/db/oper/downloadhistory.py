@@ -342,20 +342,21 @@ class DownloadHistoryOper(DbOper):
             lambda session: DownloadFiles.delete_by_fullpath(session, fullpath)
         )
 
-    def stage_delete_file_by_fullpath(self, fullpath: str) -> None:
+    def stage_delete_file_by_fullpath(self, fullpath: str, *, download_hash: Optional[str] = None) -> None:
         """
         暂存指定完整路径的下载文件记录删除。
+
+        :param fullpath: 下载文件的完整路径
+        :param download_hash: 非空时只将该任务的文件记录置为已删除
         """
         if not isinstance(self._db, Session):
             raise RuntimeError("下载文件事务删除需要调用方提供同步 Session")
-        self._db.execute(
-            sqlalchemy_update(DownloadFiles)
-            .where(
-                DownloadFiles.fullpath == fullpath,
-                DownloadFiles.state == 1,
-            )
-            .values(state=0)
+        statement = sqlalchemy_update(DownloadFiles).where(
+            DownloadFiles.fullpath == fullpath, DownloadFiles.state == 1,
         )
+        if download_hash is not None:
+            statement = statement.where(DownloadFiles.download_hash == download_hash)
+        self._db.execute(statement.values(state=0))
 
     def get_hash_by_fullpath(self, fullpath: str) -> Optional[str]:
         """

@@ -1,6 +1,6 @@
 # RFC 0001 · 可注册的资源类型、搜索源与获取方式
 
-状态为本地草案。公共入口为 [app.sdk.resources](../../app/sdk/resources.py)，契约版本为 `RESOURCE_EXTENSION_API_VERSION = 1`。本文约定插件如何描述候选及回执。手动搜索已接入检索协议。下载与订阅沿用原流程。
+状态为本地草案。公共入口为 [app.sdk.resources](../../app/sdk/resources.py)，契约版本为 `RESOURCE_EXTENSION_API_VERSION = 1`。本文约定插件如何描述候选及回执。手动搜索支持多来源候选。网页管理员可以提交单部电影的同步 STRM 交付。种子下载与订阅沿用原流程。
 
 ## 问题
 
@@ -71,12 +71,23 @@ def get_capabilities(self) -> ResourceCapabilities:
 
 文件名使用正斜线分隔的相对路径。模型只校验文本。宿主必须另行确认暂存目录归属、文件存在性、符号链接和真实路径边界。不得将凭据、Cookie、签名直链或原始异常放入候选、回执及日志。任何回执均不能单独证明已入库或已满足订阅。
 
+### 单部电影的同步交付
+
+[获取调度](../../app/chain/download/acquisition.py)仅接受[资源下载接口](../mcp-api.md#电影资源下载)核准的选择。在本人的最近搜索快照中恢复电影与候选，校验来源、类型、扩展字段和宿主写入的 `registration_id`。注册批次随来源重载而改变。不同进程的注册批次互不通用，搜索和提交需要命中同一个有效实例。客户端无权传入注册批次或覆盖快照字段。
+
+同一次注册中的资源类型只能有一个匹配的获取方。实现 `StagedAcquisitionProvider` 的插件提供配置好的 `library_root` 和两个异步方法。
+
+1. `acquire(request)` 向宿主分配的私有目录 `request.staging_dir` 独占写入一个 STRM。返回 `completed` 和一个相对文件名。每次重试分配新目录，`request_id` 不变。获取方不能自行整理或将播放凭据放入回执。
+2. [交付核验](../../app/chain/download/delivery.py)检查真实文件、链接和目标边界。宿主按 TMDb 身份重新识别电影，预览并执行本地复制，禁止覆盖。核对文件内容和成功整理历史后，才用 `resource:<request_id>` 关联该记录，避免触发种子下载器的任务完成回写。
+3. `finalize(request, committed=True)` 在核验后使新播放授权生效。提交失败必须抛出异常。未确认的交付通过 `committed=False` 释放临时状态。插件应保留同一请求重试所需的信息，不能因撤销本次操作而删除已有文件或吊销已有授权。
+4. 宿主登记下载历史和最终 STRM 的单文件索引。再次提交时复核归属、已整理的原目标、内容和历史。已有文件冲突或用户编辑时停止操作。文件复制、凭据存储和历史登记分步完成，失败时可能已存在整理记录，应优先核对后重试。临时目录随本次操作释放。
+
 ### 注册、重载和故障
 
 启用后读取声明。注册表在锁外检查声明，在锁内检查冲突并整批替换。直接替换失败时旧记录保持不变。插件重新初始化或停止时，宿主先撤销旧实例能力。若新声明无效，不回退到失效实例，不影响其他插件。调用方不得跨重载缓存提供者。
 
 ## 兼容边界与待决问题
 
-现有 BT/PT 和下载历史行为保持原样。插件仓库格式、数据库和 HTTP 路径不变。消费搜索结果的客户端需要识别可选的 `resource` 字段，并允许 `torrent_info` 为空。[双来源示例与契约测试](../../tests/contracts/compatibility/test_sdk_resources.py)使用模拟提供者。[注册测试](../../tests/runtime/plugin/test_resource_registry.py)与[生命周期测试](../../tests/runtime/plugin/test_plugin_lifecycle_status.py)覆盖冲突、停用、重载和失败隔离。
+现有 BT/PT 和下载历史行为保持原样。插件仓库格式和数据库表结构不变。原有 HTTP 路径保留。消费搜索结果的客户端需要识别可选的 `resource` 字段，并允许 `torrent_info` 为空。[双来源示例与契约测试](../../tests/contracts/compatibility/test_sdk_resources.py)使用模拟提供者。[注册测试](../../tests/runtime/plugin/test_resource_registry.py)与[生命周期测试](../../tests/runtime/plugin/test_plugin_lifecycle_status.py)覆盖冲突、停用、重载和失败隔离。
 
-获取调度需要进一步确定跨插件共享类型的归属、多获取方选择规则、暂存目录如何授予、异步任务恢复、部分集数核实及运行中插件重载的并发边界。变更回执语义或移除必需字段时须显式评估契约版本兼容性。
+当前不支持跨插件共享类型、多获取方选择、异步任务恢复和剧集获取。变更回执语义或移除必需字段时须显式评估契约版本兼容性。

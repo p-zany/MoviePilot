@@ -235,5 +235,7 @@ async def search_resources(
         if isinstance(batch, BaseException) or not registry.is_current(source):
             continue
         for item in batch:
-            unique.setdefault((item.type_id, item.source_id, item.resource_id), item)
+            # 始终覆盖插件自报的注册标识；重载后缓存快照不能转交给新实例。
+            stamped = item.model_copy(update={"registration_id": source.registration_id})
+            unique.setdefault((item.type_id, item.source_id, item.resource_id), stamped)
     return list(unique.values())

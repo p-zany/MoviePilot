@@ -429,3 +429,23 @@ def test_download_context_search_uses_template_page_and_literal_keyword(db):
             assert total == 2
 
     asyncio.run(exercise())
+
+
+def test_resource_index_deletion_matches_both_path_and_hash(db):
+    """
+    同路径的其他下载和同一任务的其他文件均不应随资源目标一起失效。
+    """
+    key = "resource:" + "b" * 64
+    path = "/media/movie.strm"
+    db.session.add_all([
+        DownloadFiles(download_hash=key, fullpath=path),
+        DownloadFiles(download_hash="bt-hash", fullpath=path),
+        DownloadFiles(download_hash=key, fullpath="/media/other.strm"),
+    ])
+    db.session.flush()
+    SessionDownloadHistoryRepository(db.session).stage_delete_file_by_fullpath(path, download_hash=key)
+    db.session.commit()
+
+    records = _repository().get_files_by_hash(key)
+    assert {item.fullpath: item.state for item in records} == {path: 0, "/media/other.strm": 1}
+    assert _repository().get_files_by_hash("bt-hash")[0].state == 1

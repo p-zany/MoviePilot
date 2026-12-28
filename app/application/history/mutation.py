@@ -196,11 +196,12 @@ class DownloadFileMutationRepository(Protocol):
     只暂存文件删除标记，由历史用例统一提交，不删除真实文件。
     """
 
-    def stage_delete_file_by_fullpath(self, fullpath: str) -> None:
+    def stage_delete_file_by_fullpath(self, fullpath: str, *, download_hash: Optional[str] = None) -> None:
         """
         暂存下载文件删除状态。
 
         :param fullpath: 下载文件的完整路径
+        :param download_hash: 非空时仅标记该任务的文件，避免影响同路径的其他记录
         """
         ...
 
@@ -334,12 +335,17 @@ class TransferHistoryMutationCommand:
                 )
 
         destination_result = self._delete_destination(history, requested=delete_destination)
-        source_result = self._delete_file(
-            history.src_fileitem if delete_source else None,
-            requested=delete_source,
-            label="源文件",
-        )
-        source_completed = source_result.status in {"deleted", "already_missing"}
+        # 资源的临时源只由本次调度清理。后续即使原路径被复用，也绝不能再按历史删除。
+        temporary_source = (history.download_hash or "").startswith("resource:")
+        if temporary_source and delete_source:
+            source_result = TransferHistoryDeleteStep(status="already_missing")
+        else:
+            source_result = self._delete_file(
+                history.src_fileitem if delete_source else None,
+                requested=delete_source,
+                label="源文件",
+            )
+        source_completed = not temporary_source and source_result.status in {"deleted", "already_missing"}
         all_requested_completed = all(
             step.status in {"not_requested", "deleted", "already_missing"}
             for step in (source_result, destination_result)
@@ -349,6 +355,8 @@ class TransferHistoryMutationCommand:
             self._stage_source_deleted(history.src_fileitem)
 
         if all_requested_completed:
+            if temporary_source and destination_result.status == "deleted":
+                self._stage_resource_deleted(history)
             self._repository.stage_delete(history_id)
 
         if source_completed or all_requested_completed:
@@ -445,6 +453,19 @@ class TransferHistoryMutationCommand:
         except Exception:
             return TransferHistoryDeleteStep(status="failed", message=f"{label}删除失败")
         return TransferHistoryDeleteStep(status="deleted")
+
+    def _stage_resource_deleted(self, history: TransferHistoryMutationRecord) -> None:
+        """
+        本地资源的下载文件索引指向最终目标。只标记与已删除目标及任务标识同时匹配的文件。
+
+        :param history: 已删除目标文件的资源整理历史
+        """
+        key, target = history.download_hash, history.dest
+        if not history.status or not key or not target:
+            return
+        item = self._file_item_payload(history.dest_fileitem)
+        if item and item.get("storage", "local") == "local" and item.get("path") == target:
+            self._download_repository.stage_delete_file_by_fullpath(target, download_hash=key)
 
     def _stage_source_deleted(self, value: Optional[JsonData]) -> None:
         """

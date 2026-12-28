@@ -209,3 +209,27 @@ def test_move_cleanup_keeps_task_when_remote_storage_query_fails():
     storage.get_file_item_strict.side_effect = StorageQueryError("SMB permission denied")
 
     assert chain._can_delete_torrent("hash-smb", "qb", []) is False
+
+
+def test_resource_transfer_skips_torrent_label_and_cleanup(monkeypatch):
+    """
+    重新整理带资源交付键的历史时，即使移动成功也不能查询、标记或清理种子。
+    """
+    chain = make_transfer_chain()
+    chain.jobview = MagicMock()
+    chain.list_torrents = MagicMock()
+    chain.transfer_completed = MagicMock()
+    chain._can_delete_torrent = MagicMock(return_value=True)
+    chain.remove_torrents = MagicMock()
+    monkeypatch.setattr(settlement_module, "get_configured_system_config", MagicMock())
+    task = make_task(17)
+    task.download_hash = "resource:" + "a" * 64
+    chain.jobview.success_tasks.return_value = [task]
+
+    chain._TransferChain__mark_torrent_completed_if_done(task.download_hash, None)
+    chain._cleanup_successful_transfer(task, MagicMock(), MagicMock())
+
+    chain.list_torrents.assert_not_called()
+    chain.transfer_completed.assert_not_called()
+    chain._can_delete_torrent.assert_not_called()
+    chain.remove_torrents.assert_not_called()
