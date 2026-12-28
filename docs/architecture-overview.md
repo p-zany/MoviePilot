@@ -843,7 +843,9 @@ flowchart LR
 所有权迁移须同步 canonical 导入、Compat manifest、公开 SDK（若涉及）、规则 05 和对应测试。
 延迟导入不能用来隐藏循环；`--write-host` 不会改写人工 policy，也不能替代语义审查。
 
-资源扩展的模型、声明校验与插件启停约定见 [RFC 0001](rfcs/0001-resource-providers.md)。资源 SDK 和注册表不参与现有种子下载分发。
+资源扩展的模型、声明校验与插件启停约定见 [RFC 0001](rfcs/0001-resource-providers.md)。
+[搜索调度](../app/chain/search/resources.py)负责将过滤后的 BT 候选与已注册搜索源的候选合并。
+非 BT 资源只提供展示信息，原有下载器和订阅仍使用既有种子流程。
 
 ### 10.2 当前架构快照
 
@@ -852,8 +854,8 @@ flowchart LR
 
 | 指标 | 当前值 |
 |---|---:|
-| Python 模块 | 1,297 |
-| 内部导入边 | 11,730 |
+| Python 模块 | 1,298 |
+| 内部导入边 | 11,754 |
 | 非平凡 SCC | 1（29 个模块的 TMDB vendor 精确 containment） |
 | Application / Chain 具体 Adapter 直连 | 0 / 0 |
 | Direct egress | 52（精确 policy 准入，Application / Chain 均为 0；本知识 Adapter 仍复用宿主 HTTP 层） |

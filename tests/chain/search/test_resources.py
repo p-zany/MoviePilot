@@ -1,0 +1,302 @@
+"""
+原生搜索源的身份、隔离与重载边界。所有来源只返回内存中的模拟数据。
+"""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from pydantic import Field, JsonValue
+
+from app.chain.search import resources
+from app.domain.context import Context, MediaInfo, TorrentInfo
+from app.domain.resources import Resource, ResourceCapabilities, ResourceSchema, ResourceType, SearchRequest
+from app.runtime.extensions.plugin.resources import ResourceRegistry
+from app.schemas.types import MediaSource, MediaType
+
+
+class _Metadata(ResourceSchema):
+    """
+    来源必须提供频道，省略认证状态时按未认证处理。
+    """
+
+    channel: str = Field(..., description="频道名")
+    verified: bool = Field(default=False, description="频道是否通过认证")
+    labels: list[JsonValue] = Field(default_factory=list, description="来源附加的展示标签")
+
+
+_VIDEO = ResourceType(type_id="demo.video", name="视频", attributes=_Metadata)
+_OTHER = ResourceType(type_id="demo.other", name="同一插件的其它类型")
+
+
+def _source(name: str, *items: Resource) -> SimpleNamespace:
+    """
+    构造仅提供视频的异步来源，保留调用参数供断言。
+    """
+    return SimpleNamespace(source_id=name, type_ids=(_VIDEO.type_id,), search=AsyncMock(return_value=items))
+
+
+def _registry(*sources: SimpleNamespace) -> ResourceRegistry:
+    """
+    注册同一个插件发布的多个检索源，它们无权返回仅声明但不支持的其它类型。
+    """
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO, _OTHER), sources=sources))
+    return registry
+
+
+def _movie() -> MediaInfo:
+    """
+    模拟元数据已补全的详情搜索。
+    """
+    return MediaInfo(media_source=MediaSource.TMDB, media_id="123", type=MediaType.MOVIE, title="镜子", year="1975")
+
+
+def _video() -> Resource:
+    """
+    生成有完整身份的候选，扩展属性中的默认值应由宿主校验时补齐。
+    """
+    return Resource(
+        type_id="demo.video", source_id="first", resource_id="one", title="镜子",
+        media_source=MediaSource.TMDB.value, media_type=MediaType.MOVIE.value, media_id="123",
+        attributes={"channel": "资料馆"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
+    """
+    来源不能越过注册时的能力范围或伪造身份，去重保留同一作品的各个版本和不同来源。
+    """
+    video = _video()
+    bad = [
+        {"source_id": "second", "resource_id": "forged"},
+        {"type_id": _OTHER.type_id, "attributes": {}, "resource_id": "other"},
+        {"media_id": "124"}, {"media_source": "douban"}, {"media_type": "电视剧"},
+        {"media_source": None, "media_type": None, "media_id": None}, {"season": 1},
+        {"attributes": {"channel": "资料馆", "verified": 1}},
+        {"attributes": {"channel": "资料馆", "labels": [{"site_cookie": "private"}]}},
+        {"attributes": {"channel": "资料馆", "labels": [{"link": "https://example.invalid/video"}]}},
+        {"attributes": {"channel": "资料馆", "labels": ["token=private"]}},
+        {"resource_id": "magnet:?sample"}, {"title": "untrusted\nheader"},
+    ]
+    first = _source(
+        "first",
+        *(video.model_copy(update={"resource_id": f"invalid-{i}", **data}) for i, data in enumerate(bad)),
+        video,
+        video.model_copy(update={"title": "重复"}), video.model_copy(update={"resource_id": "two"}),
+    )
+    second = _source("second", video.model_copy(update={"source_id": "second"}))
+    registry = _registry(first, second)
+    first.type_ids = (_VIDEO.type_id, _OTHER.type_id)
+    first.source_id = "second"
+    items = await resources.search_resources(_movie(), registry=registry)
+    assert [(item.source_id, item.resource_id) for item in items] == [
+        ("first", "one"), ("first", "two"), ("second", "one"),
+    ]
+    assert all(item.title == video.title and item.media_id == "123" for item in items)
+    assert all(item.attributes == {"channel": "资料馆", "verified": False, "labels": []} for item in items)
+
+
+@pytest.mark.asyncio
+async def test_query_projects_public_metadata_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    详情保留媒体身份，普通关键词不附带资料，订阅与无身份的详情不检索。
+    """
+    source = _source("first")
+    registry = _registry(source)
+    media = _movie()
+    media.en_title, media.original_title, media.runtime = "Mirror", "Зеркало", 106
+    media.directors = [
+        {"name": "剪辑", "job": "Editor"}, {"name": "未注明职务"},
+        {"name": "导演", "original_name": "Director", "job": "Director"},
+    ]
+    await resources.search_resources(media, registry=registry)
+    source.search.assert_awaited_once_with(SearchRequest(
+        query="镜子", year=1975, original_title="Зеркало", en_title="Mirror", runtime_minutes=106,
+        director="导演", original_director="Director", media_source="themoviedb", media_id="123", media_type="电影",
+    ))
+    source.search.reset_mock()
+    await resources.search_resources(media, raw_title=True, registry=registry)
+    source.search.assert_awaited_once_with(SearchRequest(query="镜子"))
+    source.search.reset_mock()
+    assert not await resources.search_resources(MediaInfo(title="镜子"), registry=registry)
+    assert not await resources.search_resources(MediaInfo(), raw_title=True, registry=registry)
+    assert not await resources.search_resources(media, registry=registry, season=-1)
+    monkeypatch.setattr(resources, "current_activity_run", lambda: object())
+    assert not await resources.search_resources(media, registry=registry)
+    source.search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_season_zero_is_not_an_unspecified_season() -> None:
+    """
+    搜索特别篇时丢弃普通季与未注明季号的结果。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    source = _source("first", *(
+        _video().model_copy(update={"media_type": "电视剧", "season": season}) for season in (1, None, 0)
+    ))
+    item, = await resources.search_resources(media, registry=_registry(source), season=0)
+    assert item.season == 0
+
+
+@pytest.mark.asyncio
+async def test_partial_failure_timeout_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    单个来源失败、取消或超时不影响其它结果，拒绝记录插件异常正文。
+    """
+    waiting = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def blocked(_request: SearchRequest) -> None:
+        """
+        模拟永不主动完成的来源。
+        """
+        try:
+            await waiting.wait()
+        finally:
+            stopped.set()
+
+    broken, slow, cancelled = _source("broken"), _source("slow"), _source("cancelled")
+    broken.search.side_effect = ValueError("private")
+    slow.search.side_effect = blocked
+    cancelled.search.side_effect = asyncio.CancelledError()
+    registry = _registry(broken, slow, cancelled, _source("first", _video()))
+    log = Mock()
+    monkeypatch.setattr(resources, "logger", log)
+    monkeypatch.setattr(resources, "_SOURCE_TIMEOUT_SECONDS", 0.05)
+    async with asyncio.timeout(2):
+        item, = await resources.search_resources(_movie(), registry=registry)
+    assert item.source_id == "first" and stopped.is_set()
+    assert log.warning.call_count == 2 and "private" not in str(log.mock_calls)
+
+
+@pytest.mark.asyncio
+async def test_reinitialization_discards_finished_and_pending_results() -> None:
+    """
+    同批快源先完成，慢源返回前插件重载，整批旧结果必须作废。
+    """
+    done = asyncio.Event()
+    first, second = _source("first"), _source("second")
+    declarations = ResourceCapabilities(types=(_VIDEO,), sources=(first, second))
+    registry = ResourceRegistry()
+    registry.replace("Demo", declarations)
+
+    async def fast(_request: SearchRequest) -> list[Resource]:
+        """
+        先返回有效候选。
+        """
+        done.set()
+        return [_video()]
+
+    async def slow(_request: SearchRequest) -> list[Resource]:
+        """
+        快源完成后模拟同一实例重载。
+        """
+        await done.wait()
+        registry.replace("Demo", declarations)
+        return [_video().model_copy(update={"source_id": "second"})]
+
+    first.search.side_effect, second.search.side_effect = fast, slow
+    async with asyncio.timeout(2):
+        assert not await resources.search_resources(_movie(), registry=registry)
+    second.search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_reaches_active_sources() -> None:
+    """
+    上层取消后，所有在途来源都必须收尾。
+    """
+    entered, stopped = asyncio.Event(), asyncio.Event()
+
+    async def blocked(_request: SearchRequest) -> None:
+        """
+        等待调用方取消。
+        """
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    source = _source("first")
+    source.search.side_effect = blocked
+    task = asyncio.create_task(resources.search_resources(_movie(), registry=_registry(source)))
+    async with asyncio.timeout(2):
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert stopped.is_set()
+
+
+def test_builtin_bt_preserves_ids_across_url_changes_and_distinguishes_sites() -> None:
+    """
+    内置种子标识只依赖站点和原去重键，不携带站点 Cookie、下载地址、详情或副标题。
+    """
+    torrent = TorrentInfo(site=1, site_name="PT", title="镜子", description="副标题", site_cookie="private")
+    context = Context(torrent_info=torrent, media_info=_movie())
+    first = resources.torrent_resource(context)
+    assert first and (first.type_id, first.source_id) == ("bt.torrent", "builtin.bt")
+    assert first.media_id == "123" and first.title == "镜子"
+    torrent.enclosure = "https://example.invalid/changed"
+    assert first == resources.torrent_resource(context)
+    assert not any(value in first.model_dump_json() for value in ["private", "副标题", "example.invalid"])
+    torrent.site = 2
+    second = resources.torrent_resource(context)
+    assert second and second.resource_id != first.resource_id
+    assert torrent.site_cookie == "private" and context.torrent_info is torrent
+    assert resources.torrent_resource(Context()) is None
+
+
+@pytest.mark.asyncio
+async def test_unregister_while_queued_skips_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    第一项占用唯一名额时停用插件，排队的下一项不应再调用已停用对象。
+    """
+    first, queued = _source("first"), _source("queued")
+    registry = _registry(first, queued)
+    monkeypatch.setattr(resources, "_MAX_ACTIVE_SOURCES", 1)
+
+    async def disable(_request: SearchRequest) -> list[Resource]:
+        """
+        等另一项进入排队后再模拟停用。
+        """
+        await asyncio.sleep(0)
+        registry.remove("Demo")
+        return [_video()]
+
+    first.search.side_effect = disable
+    assert not await resources.search_resources(_movie(), registry=registry)
+    first.search.assert_awaited_once()
+    queued.search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_late_result_and_invalid_source_return_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    来源吞掉超时取消也不能追加逾期结果，返回错误容器的来源同样隔离。
+    """
+    first, invalid = _source("first"), _source("invalid")
+    invalid.search.return_value = {"items": [_video()]}
+
+    async def late(_request: SearchRequest) -> list[Resource]:
+        """
+        模拟取消时回传部分结果的插件。
+        """
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return [_video()]
+        return []
+
+    monkeypatch.setattr(resources, "_SOURCE_TIMEOUT_SECONDS", 0.05)
+    first.search.side_effect = late
+    async with asyncio.timeout(2):
+        assert not await resources.search_resources(_movie(), registry=_registry(first, invalid))
+    first.search.assert_awaited_once()
+    invalid.search.assert_awaited_once()

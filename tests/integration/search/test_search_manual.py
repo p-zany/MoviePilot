@@ -14,7 +14,7 @@ from app.application.site.observation import report_site_search_outcome, report_
 from app.chain.search import manual as manual_module
 from app.chain.search.facade import SearchChain
 from app.chain.search.manual import SearchManualOwner, decode_source, encode_source
-from app.domain.context import MediaInfo, TorrentInfo
+from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.schemas.types import MediaSource, MediaType
 
 
@@ -780,3 +780,195 @@ async def test_cancelled_page_never_publishes_diagnostics_snapshot(manual_owner,
         release.set()
         await stream.aclose()
     save_context.assert_not_awaited()
+
+
+@pytest.fixture
+def resource_search(manual_owner, monkeypatch):
+    """
+    将真实资源注册表注入隔离搜索链，同一来源返回两个独立版本和一个重复候选。
+    """
+    from app.domain.resources import Resource, ResourceCapabilities, ResourceType
+    from app.runtime.extensions.plugin.resources import ResourceRegistry
+
+    async def search(request):
+        """
+        保留宿主传递的完整身份和季号，禁止用展示标题作为版本键。
+        """
+        return [
+            Resource(
+                type_id="video.clip", source_id="sample.source", resource_id=key, title="Show",
+                media_source=request.media_source, media_id=request.media_id, media_type=request.media_type,
+                season=request.season, episodes=(1, 2) if request.season is not None else (),
+            )
+            for key in ("first", "second", "first")
+        ]
+
+    registry = ResourceRegistry()
+    source = SimpleNamespace(source_id="sample.source", type_ids=("video.clip",), search=AsyncMock(side_effect=search))
+    registry.replace("Sample", ResourceCapabilities(
+        types=(ResourceType(type_id="video.clip", name="视频"),), sources=(source,),
+    ))
+    owner, _, _ = manual_owner
+    monkeypatch.setattr(owner, "pluginmanager", SimpleNamespace(resource_registry=registry))
+    # 撤下手动页测试的记数替身，验证真实的共享缓存与按用户快照分流。
+    monkeypatch.delattr(owner, "_async_save_results")
+    cache = {owner._RESULT_CACHE_KEY: [Context(torrent_info=TorrentInfo(title="旧结果"))]}
+
+    async def save_cache(value, key):
+        """
+        仅在用例内模拟跨 JSON 序列化的缓存存储。
+        """
+        cache[key] = value
+
+    async def load_cache(key):
+        """
+        按用户上下文缓存键取回模拟值。
+        """
+        return cache.get(key)
+
+    monkeypatch.setattr(owner, "async_save_cache", save_cache)
+    monkeypatch.setattr(owner, "async_load_cache", load_cache)
+    return owner, source.search
+
+
+@pytest.mark.asyncio
+async def test_mixed_page_preserves_pt_order_and_keeps_resource_versions(resource_search, monkeypatch):
+    """
+    站点结果保留原下载信息；插件只返回候选，续页和显式站点请求不重新调用来源。
+    """
+    owner, search = resource_search
+    save = AsyncMock()
+    monkeypatch.setattr(owner, "async_save_search_context", save)
+    result = await events(owner.search_page_events(params={"keyword": "Show", "user_id": 12}))
+    page, done = result[-2:]
+    assert page["type"] == "replace" and done["type"] == "done"
+    assert page["total_items"] == page["candidate_items"] == 4
+    assert done["diagnostics"]["stage_counts"] == {"candidates": 4, "retained": 4}
+    plugin = next(site for site in done["diagnostics"]["searched_sites"] if site["site_id"] is None)
+    assert plugin["outcome"] == "success" and plugin["raw_count"] == 2
+    pt, clips = page["items"][:2], page["items"][2:]
+    assert [item["torrent_info"]["site"] for item in pt] == [1, 2]
+    assert all(item["resource"]["type_id"] == "bt.torrent" and item["torrent_info"]["enclosure"] for item in pt)
+    assert [item["resource"]["resource_id"] for item in clips] == ["first", "second"]
+    assert all(item["torrent_info"] is None and item["media_info"] is None for item in clips)
+    user, snapshot = save.await_args.args
+    assert user == 12 and snapshot.results[-1].resource.resource_id == "second"
+    assert [item.to_dict() for item in await owner.async_last_search_results()] == pt
+    assert search.await_args.args[0].media_id is None
+    for extra in ({"sites": [1]}, {"page": 1}, {"source": site_facts(result)[0]["source"], "page": 0}):
+        filtered = await events(owner.search_page_events(params={"keyword": "Show", **extra}))
+        assert all(item["torrent_info"] for item in filtered[-2]["items"])
+    search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["page", "list", "stream"])
+async def test_exact_resource_only_result_round_trips_special_season(resource_search, monkeypatch, mode):
+    """
+    三种精确搜索都传递特别篇身份，纯在线结果经用户 JSON 快照还原后保留非空集号。
+    """
+    from app.api.endpoints import search as endpoint
+    from app.schemas.search import SearchLastContextData
+    from app.schemas.token import TokenPayload
+
+    owner, search = resource_search
+    media = MediaInfo(media_source=MediaSource.TMDB, media_id="7", tmdb_id=7,
+                      type=MediaType.TV, title="Show", names=["Show"])
+    recognizer = manual_module.MediaChain()
+    monkeypatch.setattr(recognizer, "async_recognize_media", AsyncMock(return_value=media))
+    monkeypatch.setattr(recognizer, "async_supplement_media_info", AsyncMock(return_value=media))
+    monkeypatch.setattr(owner, "_sync_indexers", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(owner, "_SearchChain__async_search_all_sites", AsyncMock(return_value=[]))
+    monkeypatch.setattr(owner, "_SearchChain__async_search_all_sites_stream", _empty_search_batches)
+    monkeypatch.setattr(owner, "async_save_last_search_params", AsyncMock())
+    monkeypatch.setattr(owner, "cancel_ai_recommend", Mock())
+    monkeypatch.setattr(endpoint, "SearchChain", lambda: owner)
+    params = {"media_source": MediaSource.TMDB, "media_id": "7", "mtype": MediaType.TV, "season": 0}
+    if mode == "page":
+        result = await events(owner.search_page_events(params={**params, "user_id": 17}))
+        items = result[-2]["items"]
+        assert result[-1]["diagnostics"]["stage_counts"] == {"candidates": 2, "retained": 2}
+    elif mode == "stream":
+        result = await events(endpoint._iter_user_search_events(
+            owner.async_search_by_id_stream(**params, cache_local=True), 17, params=params,
+        ))
+        items = result[-1]["items"]
+        assert result[-2]["items"] == items
+        assert result[-1]["candidate_items"] == result[-1]["total_items"] == 2
+    else:
+        response = await endpoint.search_by_id(
+            media_source=MediaSource.TMDB, media_id="7", mtype="tv", season="0", _=TokenPayload(sub=17),
+        )
+        assert response.success
+        items = response.data
+    assert [item["resource"]["resource_id"] for item in items] == ["first", "second"]
+    assert all(item["torrent_info"] is None and item["media_info"]["media_id"] == "7" for item in items)
+    search.assert_awaited_once()
+    request = search.await_args.args[0]
+    assert (request.media_id, request.season) == ("7", 0)
+    assert items[0]["resource"]["episodes"] == [1, 2]
+    assert await owner.async_last_search_results() == []
+    restored = (await endpoint.search_latest_context(TokenPayload(sub=17))).data
+    assert isinstance(restored, SearchLastContextData)
+    assert restored.results[0].resource.episodes == (1, 2)
+    assert restored.results[0].resource.season == 0
+    assert not (await endpoint.search_latest_context(TokenPayload(sub=18))).data.results
+
+
+async def _empty_search_batches(**_params):
+    """
+    模拟所有站点均无种子的渐进搜索结果。
+    """
+    yield {"type": "append", "items": []}
+
+
+@pytest.mark.asyncio
+async def test_title_only_source_is_published_and_respects_search_scope(resource_search, monkeypatch):
+    """
+    无种子结果时仍返回标题命中，站点浏览、音乐、指定站点及后续页不调用扩展来源。
+    """
+    owner, search = resource_search
+    monkeypatch.setattr(owner, "_SearchChain__async_search_all_sites", AsyncMock(return_value=[]))
+    monkeypatch.setattr(owner, "_SearchChain__async_search_all_sites_stream", _empty_search_batches)
+    monkeypatch.setattr(owner, "async_save_last_search_params", AsyncMock())
+    monkeypatch.setattr(owner, "cancel_ai_recommend", Mock())
+    result = await owner.async_search_by_title("Show", cache_local=True)
+    assert await owner.async_last_search_results() == []
+    stream = await events(owner.async_search_by_title_stream("Show", cache_local=True))
+    assert [item.resource.resource_id for item in result] == ["first", "second"]
+    assert stream[-1]["items"] == stream[-2]["items"] == [item.to_dict() for item in result]
+    assert stream[-1]["candidate_items"] == stream[-1]["total_items"] == 2
+    assert await owner.async_last_search_results() == []
+    assert await owner.async_search_by_title("Show", sites=[1]) == []
+    assert await owner.async_search_by_title("Show", page=1) == []
+    assert await owner.async_search_by_title("") == []
+    assert await owner.async_search_by_title("Show", mtype=MediaType.MUSIC) == []
+    assert search.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_mixed_title_stream_publishes_same_identities_in_append_and_done(resource_search, monkeypatch):
+    """
+    关键词流没有替换事件，逐批追加的种子必须从首批起就带上最终的统一资源身份。
+    """
+    owner, search = resource_search
+
+    async def site_batches(**_params):
+        """
+        分两批返回站点结果，模拟客户端逐批构造资源列表。
+        """
+        for site in (1, 2):
+            yield {"items": [TorrentInfo(site=site, title="Show", site_name=f"PT {site}")]}
+
+    monkeypatch.setattr(owner, "_SearchChain__async_search_all_sites_stream", site_batches)
+    stream = owner.async_search_by_title_stream("Show", rule_groups=[])
+    first = await anext(stream)
+    search.assert_not_awaited()
+    remaining = await events(stream)
+    appended = [item for event in [first, *remaining[:-1]] for item in event["items"]]
+    assert remaining[-1]["type"] == "done"
+    assert [item["resource"]["source_id"] for item in appended] == [
+        "builtin.bt", "builtin.bt", "sample.source", "sample.source",
+    ]
+    assert appended == remaining[-1]["items"]
+    search.assert_awaited_once()

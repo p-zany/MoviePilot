@@ -390,6 +390,18 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 `GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
 附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
 
+### 多来源资源搜索
+
+`GET /api/v1/search/media/{media_id}` 和 `GET /api/v1/search/title`、对应的 `/stream` 以及按用户保存的 `GET /api/v1/search/last/context`
+支持可选的 `resource` 字段。保留原有搜索权限和外层响应格式。只在未指定站点的首次查询检索扩展来源。
+Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按原有站点规则处理。
+旧接口 `GET /api/v1/search/last` 与种子推荐共用站点结果缓存，不保存仅含扩展资源的候选。
+
+- `resource.type_id`、`source_id` 和 `resource_id` 共同标识版本。同片不同版本可以共享媒体编号。
+- `title`、`duration_seconds`、`resolution` 和 `attributes` 用于展示。详情查询的候选还带有媒体身份。
+- 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
+  不可送入种子下载接口。检索返回的对象不授予下载权限。
+
 ### 资源搜索诊断
 
 Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` 事件增加可选

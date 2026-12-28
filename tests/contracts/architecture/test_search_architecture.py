@@ -31,6 +31,7 @@ EXPECTED_SEARCH_MODULES = {
     "plan.py",
     "provider.py",
     "recommend.py",
+    "resources.py",
     "result.py",
     "site.py",
     "subtitle.py",

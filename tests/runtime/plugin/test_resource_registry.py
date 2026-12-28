@@ -130,3 +130,33 @@ def test_invalid_capabilities_do_not_publish_partial_declarations() -> None:
         assert registry.get_type("demo.video") is None
         assert registry.get_source("demo.search") is None
         assert registry.get_provider("demo.file") is None
+
+
+@pytest.mark.parametrize("adapter", [_Adapter(type_ids=("bt.torrent",)), _Adapter(source_id="builtin.bt")])
+def test_plugins_cannot_impersonate_builtin_torrents(adapter: _Adapter) -> None:
+    """
+    内置类型或来源被占用时，不能让同批声明部分生效。
+    """
+    registry = ResourceRegistry()
+    with pytest.raises(ValueError, match="宿主占用"):
+        registry.replace("Fake", _declarations(adapter))
+    assert not registry.has_sources()
+    assert registry.get_type(adapter.type_ids[0]) is None
+    assert registry.get_provider(adapter.provider_id) is None
+
+
+def test_source_snapshot_tracks_registration_instead_of_plugin_object() -> None:
+    """
+    重复初始化复用同一实例和标识时，旧请求也不能将结果归入新注册。
+    """
+    registry = ResourceRegistry()
+    capabilities = _declarations(_Adapter())
+    registry.replace("Demo", capabilities)
+    original, = registry.source_snapshot()
+    assert registry.has_sources() and registry.is_current(original)
+    registry.replace("Demo", capabilities)
+    current, = registry.source_snapshot()
+    assert original.source is current.source
+    assert not registry.is_current(original) and registry.is_current(current)
+    registry.remove("Demo")
+    assert not registry.has_sources() and not registry.is_current(current)

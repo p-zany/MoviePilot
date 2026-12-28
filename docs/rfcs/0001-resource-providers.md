@@ -1,6 +1,6 @@
 # RFC 0001 · 可注册的资源类型、搜索源与获取方式
 
-状态为本地草案。公共入口为 [app.sdk.resources](../../app/sdk/resources.py)，契约版本为 `RESOURCE_EXTENSION_API_VERSION = 1`。本文约定插件如何描述候选及回执。原生搜索、下载和订阅尚未调用这套接口。
+状态为本地草案。公共入口为 [app.sdk.resources](../../app/sdk/resources.py)，契约版本为 `RESOURCE_EXTENSION_API_VERSION = 1`。本文约定插件如何描述候选及回执。手动搜索已接入检索协议。下载与订阅沿用原流程。
 
 ## 问题
 
@@ -49,6 +49,16 @@ def get_capabilities(self) -> ResourceCapabilities:
 
 时长和分辨率属于通用字段。频道等专有字段由 `ResourceSchema` 子类声明。通过 `VIDEO.attributes.model_json_schema()` 读取描述。构造 `Resource` 只检查通用结构，使用 `VIDEO.validate_resource(candidate)` 核对类型和扩展字段，并使用返回的副本。来源和获取方都必须声明相应类型，宿主还须检查候选的来源与本次调用一致。客户端回传的展示数据不能充当授权凭证。
 
+### 原生多来源检索
+
+[调度器](../../app/chain/search/resources.py)复用插件管理器持有的注册表。媒体详情搜索传入主标题、来源、类型、编号和所选季号，以及可用的年份、原名、英文名、导演和片长。媒体来源和类型使用宿主枚举的值，例如 `themoviedb` 和 `电影`。普通标题查询只传入关键词。指定站点、来源续页、音乐、字幕和订阅不调度扩展源。
+
+原有 BT/PT 和种子插件先完成站点检索、别名回退、过滤与排序。启用资源搜索源后，内置适配器将保留的种子投影为 `bt.torrent`，来源为 `builtin.bt`。两项标识由宿主保留。候选编号由站点编号和原有去重键的摘要生成，不依赖临时下载地址。无法投影时仍保留原种子。
+
+同一轮扩展检索最多并发调用四个来源，每个来源的 20 秒协作式超时包含排队时间。来源须自行限制阻塞工作与子进程。每次检索按注册顺序合并，保留来源内的顺序。来源失败或超时不影响其他来源。调用方取消会传给在途查询。等待名额、来源返回和最终合并时都要核对注册快照，已撤销和重载前的结果作废。
+
+宿主按本次调用的来源、声明类型、扩展属性、媒体身份与指定季号逐条校验。类型、来源、来源内编号相同的候选只保留首条。不同版本和不同来源的同一编号各自保留。宿主拒绝常见凭据字段与包含传输地址的候选，来源仍须只提供可公开展示的数据。结果结构和用户缓存见[搜索接口](../mcp-api.md#多来源资源搜索)。
+
 ### 交付与结算
 
 `ResourceSource.search(SearchRequest)` 异步返回候选序列，空序列表示未命中。只有宿主批准的手动操作或订阅任务才可调用 `AcquisitionProvider.acquire(AcquisitionRequest)`。提供者按请求标识保证幂等。回执 `AcquisitionResult` 的三种载荷互斥。
@@ -67,6 +77,6 @@ def get_capabilities(self) -> ResourceCapabilities:
 
 ## 兼容边界与待决问题
 
-现有 BT/PT 和下载历史行为保持原样。插件仓库格式、数据库、HTTP 接口、前端不变。[双来源示例与契约测试](../../tests/contracts/compatibility/test_sdk_resources.py)使用模拟提供者。[注册测试](../../tests/runtime/plugin/test_resource_registry.py)与[生命周期测试](../../tests/runtime/plugin/test_plugin_lifecycle_status.py)覆盖冲突、停用、重载和失败隔离。
+现有 BT/PT 和下载历史行为保持原样。插件仓库格式、数据库和 HTTP 路径不变。消费搜索结果的客户端需要识别可选的 `resource` 字段，并允许 `torrent_info` 为空。[双来源示例与契约测试](../../tests/contracts/compatibility/test_sdk_resources.py)使用模拟提供者。[注册测试](../../tests/runtime/plugin/test_resource_registry.py)与[生命周期测试](../../tests/runtime/plugin/test_plugin_lifecycle_status.py)覆盖冲突、停用、重载和失败隔离。
 
-正式调度需要进一步确定跨插件共享类型的归属、多获取方选择规则、暂存目录如何授予、异步任务恢复、部分集数核实及运行中插件重载的并发边界。变更回执语义或移除必需字段时须显式评估契约版本兼容性。
+获取调度需要进一步确定跨插件共享类型的归属、多获取方选择规则、暂存目录如何授予、异步任务恢复、部分集数核实及运行中插件重载的并发边界。变更回执语义或移除必需字段时须显式评估契约版本兼容性。

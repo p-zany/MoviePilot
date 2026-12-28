@@ -8,10 +8,15 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Annotated, Final, Optional, Protocol, Self, runtime_checkable
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, model_validator
+
+from app.schemas.common import JsonData
 
 # 标识插件声明所依赖的资源契约版本，与宿主及插件发行版本独立。
 RESOURCE_EXTENSION_API_VERSION: Final[int] = 1
+# 宿主已保留的种子类型及检索来源，插件声明不得覆盖。
+BUILTIN_BT_TYPE_ID: Final = "bt.torrent"
+BUILTIN_BT_SOURCE_ID: Final = "builtin.bt"
 
 _IDENTIFIER_PATTERN = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$"
 _Identifier = Annotated[str, Field(max_length=128, pattern=_IDENTIFIER_PATTERN)]
@@ -89,6 +94,12 @@ class SearchRequest(_MediaSelection):
     """
 
     query: _Text = Field(..., description="非空的搜索关键词")
+    year: Optional[int] = Field(default=None, ge=1000, le=2999, description="四位上映年份")
+    original_title: Optional[_Text] = Field(default=None, description="媒体原名")
+    en_title: Optional[_Text] = Field(default=None, description="媒体英文名")
+    director: Optional[_Text] = Field(default=None, description="导演姓名")
+    original_director: Optional[_Text] = Field(default=None, description="导演原名")
+    runtime_minutes: Optional[PositiveInt] = Field(default=None, description="参考片长，单位为分钟")
 
 
 class Resource(_MediaSelection):
@@ -104,7 +115,7 @@ class Resource(_MediaSelection):
     title: _Text = Field(..., description="来源提供的资源标题")
     duration_seconds: Optional[PositiveInt] = Field(default=None, description="时长，单位为秒，未知时留空")
     resolution: Optional[_Text] = Field(default=None, description="画面分辨率，例如 1080p，未知时留空")
-    attributes: dict[str, JsonValue] = Field(default_factory=dict, description="由资源类型声明约束的扩展属性")
+    attributes: dict[str, JsonData] = Field(default_factory=dict, description="由资源类型声明约束的扩展属性")
 
 
 class ResourceType(_Contract):
@@ -128,7 +139,9 @@ class ResourceType(_Contract):
         if candidate.type_id != self.type_id:
             raise ValueError("候选与声明的资源类型不一致")
         attributes = self.attributes.model_validate(candidate.attributes, strict=True, extra="forbid")
-        return candidate.model_copy(update={"attributes": attributes.model_dump(mode="json", by_alias=True)})
+        # 插件可自定义序列化器，再次校验以确保导出的是合法属性字典。
+        serialized = attributes.model_dump(mode="json", by_alias=True)
+        return Resource.model_validate({**candidate.model_dump(exclude={"attributes"}), "attributes": serialized})
 
 
 class AcquisitionRequest(_Contract):

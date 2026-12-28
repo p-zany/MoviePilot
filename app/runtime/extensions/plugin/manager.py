@@ -43,6 +43,7 @@ from app.runtime.extensions.plugin.metadata import PluginMetadataMapper
 from app.runtime.extensions.plugin.monitor import PluginChangeMonitor
 from app.runtime.extensions.plugin.projection import PluginProjection
 from app.runtime.extensions.plugin.registry import PluginRegistry
+from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.runtime.extensions.plugin.runtime import PluginRuntime
 from app.runtime.extensions.plugin.tools import PluginToolCatalog
 from app.runtime.log import clear_plugin_instance_log_level as clear_instance_log_level_override
@@ -1147,6 +1148,13 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         获取运行中插件声明的媒体数据源。
         """
         return self._plugin_projection().media_sources(pid)
+
+    @property
+    def resource_registry(self) -> ResourceRegistry:
+        """
+        取得当前运行时的资源能力注册表，供检索链按请求读取启用来源。
+        """
+        return self._plugin_runtime.resources
 
     def get_classification_fields(
         self,

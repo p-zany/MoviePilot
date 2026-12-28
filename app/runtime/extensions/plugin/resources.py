@@ -6,9 +6,13 @@ from __future__ import annotations
 
 import inspect
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from app.domain.resources import (
+    BUILTIN_BT_SOURCE_ID,
+    BUILTIN_BT_TYPE_ID,
     AcquisitionProvider,
     ResourceCapabilities,
     ResourceSource,
@@ -42,6 +46,23 @@ def _check_types(type_ids: tuple[str, ...], types: dict[str, ResourceType]) -> N
         raise ValueError("资源能力引用了本插件未声明的类型")
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class RegisteredSource:
+    """
+    单次注册的来源快照。同一对象重新注册也会得到独立快照，用于淘汰在途旧结果。
+
+    :param plugin_id: 注册此来源的插件实例标识
+    :param source_id: 注册时校验过的稳定来源标识
+    :param source: 只在注册表锁外调用的异步搜索源
+    :param types: 此搜索源声明支持的资源类型子集
+    """
+
+    plugin_id: str
+    source_id: str
+    source: ResourceSource
+    types: Mapping[str, ResourceType]
+
+
 @dataclass(slots=True)
 class _Declarations:
     """
@@ -53,11 +74,11 @@ class _Declarations:
     """
 
     types: dict[str, ResourceType] = field(default_factory=dict)
-    sources: dict[str, ResourceSource] = field(default_factory=dict)
+    sources: dict[str, RegisteredSource] = field(default_factory=dict)
     providers: dict[str, AcquisitionProvider] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, capabilities: ResourceCapabilities) -> _Declarations:
+    def build(cls, plugin_id: str, capabilities: ResourceCapabilities) -> _Declarations:
         """
         在锁外构建完整索引，重验已有值对象及其可导出的属性模式。
 
@@ -70,13 +91,19 @@ class _Declarations:
             if not isinstance(item, ResourceType):
                 raise ValueError("资源类型声明无效")
             declared = ResourceType.model_validate(item)
+            if declared.type_id == BUILTIN_BT_TYPE_ID:
+                raise ValueError("资源类型已由宿主占用")
             declared.attributes.model_json_schema()
             _insert(result.types, declared.type_id, declared)
         for source in capabilities.sources:
             if not isinstance(source, ResourceSource) or not inspect.iscoroutinefunction(source.search):
                 raise ValueError("资源来源必须实现异步搜索")
-            _check_types(source.type_ids, result.types)
-            _insert(result.sources, source.source_id, source)
+            source_id, type_ids = source.source_id, source.type_ids
+            if source_id == BUILTIN_BT_SOURCE_ID:
+                raise ValueError("资源来源已由宿主占用")
+            _check_types(type_ids, result.types)
+            types = MappingProxyType({key: result.types[key] for key in type_ids})
+            _insert(result.sources, source_id, RegisteredSource(plugin_id, source_id, source, types))
         for provider in capabilities.providers:
             if not isinstance(provider, AcquisitionProvider) or not inspect.iscoroutinefunction(provider.acquire):
                 raise ValueError("资源获取方式必须实现异步获取")
@@ -117,7 +144,7 @@ class ResourceRegistry:
         """
         if not plugin_id.strip():
             raise ValueError("插件实例标识不能为空")
-        candidate = _Declarations.build(capabilities)
+        candidate = _Declarations.build(plugin_id, capabilities)
         with self._lock:
             if any(
                 owner != plugin_id and candidate.conflicts(current)
@@ -145,7 +172,29 @@ class ResourceRegistry:
         按来源标识查找当前搜索源，未注册时返回 None。
         """
         with self._lock:
-            return next((p.sources[source_id] for p in self._plugins.values() if source_id in p.sources), None)
+            return next((p.sources[source_id].source for p in self._plugins.values() if source_id in p.sources), None)
+
+    def has_sources(self) -> bool:
+        """
+        判断当前是否有启用的搜索源，仅声明类型或获取方不影响原搜索。
+        """
+        with self._lock:
+            return any(plugin.sources for plugin in self._plugins.values())
+
+    def source_snapshot(self) -> tuple[RegisteredSource, ...]:
+        """
+        按注册顺序取得本次搜索的全部来源，锁内不访问插件属性或方法。
+        """
+        with self._lock:
+            return tuple(item for plugin in self._plugins.values() for item in plugin.sources.values())
+
+    def is_current(self, item: RegisteredSource) -> bool:
+        """
+        核实来源仍由本次注册持有；插件重载、停用或者撤销后旧快照失效。
+        """
+        with self._lock:
+            plugin = self._plugins.get(item.plugin_id)
+            return plugin is not None and plugin.sources.get(item.source_id) is item
 
     def get_provider(self, provider_id: str) -> AcquisitionProvider | None:
         """

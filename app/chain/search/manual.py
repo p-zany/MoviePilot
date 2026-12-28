@@ -18,7 +18,7 @@ from app.application.search.state import SearchStateService
 from app.application.site.observation import SiteSearchObservation
 from app.chain.media import MediaChain
 from app.chain.search.contract import _SearchOwnerBase
-from app.chain.search.execution import MediaSearchPlan, _candidate_contexts
+from app.chain.search.execution import MediaSearchPlan, _candidate_contexts, merge_search_resources
 from app.chain.search.media import _build_missing_media_map
 from app.chain.search.result import SearchResultOwner
 from app.chain.search.scan import RESTART_AFTER_SECONDS, SearchSources
@@ -170,11 +170,12 @@ class _ManualPage:
             diagnostics=self.counts,
         )
 
-    def diagnostics(self, contexts: list[Context]) -> "SearchDiagnostics":
+    def diagnostics(self, contexts: list[Context], resource_count: int = 0) -> "SearchDiagnostics":
         """
         在完整页处理后生成请求独有的诊断，规则跳过不会伪装成资源拒绝。
 
         :param contexts: 本页最终过滤结果
+        :param resource_count: 已通过声明校验的扩展来源候选数
         :return: 仅描述本次页请求的安全诊断快照
         """
         from app.schemas.search import (
@@ -206,7 +207,7 @@ class _ManualPage:
         warnings.extend(SearchDiagnosticWarning(code=code) for code in sorted(warning_codes))
         return SearchDiagnostics(
             search_id=self.search_id, scope="page", searched_sites=list(sites.values()),
-            stage_counts=SearchDiagnosticCounts(candidates=len(self.torrents), retained=len(contexts)),
+            stage_counts=SearchDiagnosticCounts(candidates=len(self.torrents) + resource_count, retained=len(contexts)),
             rejection_reasons=[SearchDiagnosticRejection(code=code, count=count)
                                for code, count in sorted(self.counts.items()) if count and code != "matched"],
             rule_groups=rules, warnings=warnings,
@@ -313,7 +314,13 @@ async def _page_events(manual: _ManualPage, params: dict[str, Any]) -> AsyncGene
         if contexts or not initial:
             break
         keys = manual.sources.add_keywords()
-    diagnostics = await _offload(manual.diagnostics, contexts)
+    added = await merge_search_resources(
+        manual.owner, contexts, manual.media, sites=manual.plan.sites, season=params.get("season"),
+        raw_title=manual.raw_title, first_page=initial and page == 0,
+    )
+    if added:
+        manual.observations.append(_site_diagnostic("plugin", None, SiteSearchObservation(True, "success"), added))
+    diagnostics = await _offload(manual.diagnostics, contexts, added)
     if initial:
         # 首页沿用原搜索的结果缓存与上次搜索参数；续页不覆盖它们，累计结果由客户端持有。
         await manual.owner._async_save_results(contexts)
@@ -334,7 +341,7 @@ async def _page_events(manual: _ManualPage, params: dict[str, Any]) -> AsyncGene
     items = [context.to_dict() for context in contexts]
     source_facts = [facts_by_key[key] for key in manual.sources.queries if key in facts_by_key]
     yield {"type": "replace", "stage": "filtered", "value": 100, "items": items,
-           "total_items": len(items), "candidate_items": len(manual.torrents), "sources": source_facts}
+           "total_items": len(items), "candidate_items": len(manual.torrents) + added, "sources": source_facts}
     yield {"type": "done", "stage": "done", "total_items": len(items), "sources": source_facts,
            "diagnostics": diagnostics.model_dump(mode="json")}
 

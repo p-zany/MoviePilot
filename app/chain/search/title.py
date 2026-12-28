@@ -20,7 +20,8 @@ from app.application.configuration import (
     get_configured_system_config,
 )
 from app.chain.search.contract import _SearchOwnerBase as _SearchOwnerBase
-from app.domain.context import Context, TorrentInfo
+from app.chain.search.execution import merge_search_resources, project_search_torrents
+from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.domain.metainfo import MetaInfo
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
@@ -54,6 +55,18 @@ def _build_title_search_params(
         "sites": sites,
     }
     return provider_params, cache_params
+
+
+async def _merge_title_resources(
+    owner: _SearchOwnerBase, contexts: list[Context], params: dict[str, Any],
+) -> int:
+    """
+    关键词搜索只向来源提供原始标题，首页浏览和翻页不触发附加查询。
+    """
+    media = MediaInfo(title=params["keyword"], type=params.get("mtype") or MediaType.UNKNOWN)
+    return await merge_search_resources(
+        owner, contexts, media, sites=params["sites"], raw_title=True, first_page=params["page"] in (0, None),
+    )
 
 
 def _build_title_contexts(
@@ -268,6 +281,7 @@ class SearchTitleOwner(_SearchOwnerBase):
         用异步 I/O 与线程池过滤外壳驱动共享标题搜索状态机。
         """
         response: object = None
+        search_params: dict[str, Any] = {}
         while True:
             try:
                 request = resolution.send(response)
@@ -278,6 +292,7 @@ class SearchTitleOwner(_SearchOwnerBase):
                 await self.async_save_last_search_params(**request.params)
                 response = None
             elif isinstance(request, _TitleSearchProviderRequest):
+                search_params = request.params
                 response = (
                     await self._SearchChain__async_search_all_sites(
                         **request.params
@@ -286,13 +301,13 @@ class SearchTitleOwner(_SearchOwnerBase):
                 )
             elif isinstance(request, _TitleSearchResolveRequest):
                 if request.torrents:
-                    response = await run_in_threadpool(
+                    result = await run_in_threadpool(
                         SearchTitleOwner._resolve_title_request, self, request
                     )
                 else:
-                    response = SearchTitleOwner._resolve_title_request(
-                        self, request
-                    )
+                    result = SearchTitleOwner._resolve_title_request(self, request)
+                added = await _merge_title_resources(self, result.contexts, search_params)
+                response = _TitleSearchResult(result.contexts) if added else result
             else:
                 await self._async_save_results(request.contexts)
                 response = None
@@ -429,6 +444,7 @@ class SearchTitleOwner(_SearchOwnerBase):
                 result, mtype, self._build_title_search_meta
             )
             if batch_contexts:
+                project_search_torrents(self, batch_contexts, mtype)
                 contexts.extend(batch_contexts)
             yield {
                 **event,
@@ -437,6 +453,16 @@ class SearchTitleOwner(_SearchOwnerBase):
                 "total_items": len(contexts),
             }
 
+        # 标题流没有最终替换事件。已发送的种子保留原身份，扩展来源只检索一次。
+        extra: list[Context] = []
+        added = await _merge_title_resources(self, extra, search_params)
+        if added:
+            contexts.extend(extra)
+            candidate_count += added
+            yield {
+                "type": "append", "stage": "searching", "total_items": len(contexts),
+                "items": [context.to_dict() for context in extra],
+            }
         if cache_local:
             await self._async_save_results(contexts)
 

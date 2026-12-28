@@ -25,6 +25,7 @@ from app.domain.meta.metamusic import (
     normalize_audio_format,
 )
 from app.domain.metainfo import MetaInfo
+from app.domain.resources import Resource
 from app.foundation import temporal as time_tools
 from app.schemas.category import ClassificationFactValue, ClassificationResult
 from app.schemas.common import JsonData
@@ -2411,6 +2412,7 @@ class Context:
     :param meta_info: 识别信息
     :param media_info: 媒体信息
     :param torrent_info: 种子信息
+    :param resource: 已校验的统一资源候选，旧缓存和非混合入口可为空
     :param media_recognize_fail_count: 媒体识别失败次数
     :param resource_source: 候选资源来源：rss、spider、search、unknown
     :param match_source: 候选匹配来源：MediaSource 枚举值、title、unknown
@@ -2442,6 +2444,7 @@ class Context:
     music_track_keys: Optional[List[str]] = None
     subscription_download: Optional[Dict[str, JsonData]] = None
     origin_media: Optional[Dict[str, JsonData]] = None
+    resource: Optional[Resource] = None
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -2450,6 +2453,7 @@ class Context:
         return {
             "meta_info": self.meta_info.to_dict() if self.meta_info else None,
             "torrent_info": self.torrent_info.to_dict() if self.torrent_info else None,
+            **({"resource": self.resource.model_dump(mode="json")} if self.resource is not None else {}),
             "media_info": self.media_info.to_dict() if self.media_info else None,
             "media_recognize_fail_count": self.media_recognize_fail_count,
             "resource_source": self.resource_source,

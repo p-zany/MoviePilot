@@ -1,6 +1,11 @@
 # Search APIs
 
-Title and torrent search result discovery and recommendation search.
+Title and media resource search, result discovery and recommendations.
+
+Search results can contain an optional `resource` next to `torrent_info`. Identify
+a version by the three fields `type_id`, `source_id` and `resource_id`. Keep
+distinct versions of a work. Only use the torrent download workflow for items
+with actual torrent data. Online candidates are read-only.
 
 ## Operations
 

@@ -6,7 +6,7 @@ import asyncio
 import random
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, AsyncIterator, Callable, Dict, Generator, Iterator, List, Literal, Optional, cast
 
 from app.application.subscription.activity import current_activity_run
@@ -14,11 +14,13 @@ from app.application.subscription.sitebudget import SubscriptionSiteBudget
 from app.chain.media import MediaChain
 from app.chain.search.contract import _SearchOwnerBase
 from app.chain.search.plan import SearchPlanOwner
+from app.chain.search.resources import search_resources, torrent_resource
 from app.domain.context import Context, MediaInfo, MusicInfo, TorrentInfo
 from app.domain.metainfo import MetaInfo
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
 from app.schemas.mediaserver import NotExistMediaInfo
+from app.schemas.types import MediaType
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,12 +78,16 @@ class _SearchOutcome:
     :param candidate_count: 站点返回的原始候选资源总数
     :param counts: 各筛选阶段或匹配原因的诊断计数
     :param recognition_failed: 是否因目标媒体识别失败而提前结束
+    :param media: 本轮识别与补全后的目标，供扩展来源复用同一身份
+    :param season: 本次限定的单季，0 表示特别篇
     """
 
     contexts: List[Context]
     candidate_count: int = 0
     counts: Dict[str, int] = field(default_factory=dict)
     recognition_failed: bool = False
+    media: Optional[MediaInfo | MusicInfo] = None
+    season: Optional[int] = None
 
 
 def _has_subscription_budget(owner: _SearchOwnerBase) -> bool:
@@ -89,6 +95,61 @@ def _has_subscription_budget(owner: _SearchOwnerBase) -> bool:
     识别已启用站点预算的订阅搜索，普通搜索保留原有查询策略。
     """
     return isinstance(getattr(owner, "_subscription_site_budget", None), SubscriptionSiteBudget)
+
+
+def project_search_torrents(
+    owner: _SearchOwnerBase, contexts: list[Context], media_type: Optional[MediaType],
+) -> bool:
+    """
+    为混合搜索中已通过过滤的一批种子补充资源身份，供逐批追加和最终列表共用。
+
+    :param owner: 提供本轮的插件注册表与订阅预算
+    :param contexts: 本次新接收的种子候选，可为空
+    :param media_type: 关键词检索未指定媒体类型时可为空
+    :return: 本轮是否启用了扩展搜索来源
+    """
+    if media_type == MediaType.MUSIC or current_activity_run() is not None or _has_subscription_budget(owner):
+        return False
+    registry = getattr(getattr(owner, "pluginmanager", None), "resource_registry", None)
+    if not registry or not registry.has_sources():
+        return False
+    for context in contexts:
+        context.resource = torrent_resource(context)
+    return True
+
+
+async def merge_search_resources(
+    owner: _SearchOwnerBase, contexts: list[Context], media: Optional[MediaInfo | MusicInfo],
+    *, sites: Optional[list[int]], season: Optional[int] = None, raw_title: bool = False, first_page: bool = True,
+) -> int:
+    """
+    在站点筛选和别名回退结束后，给种子附加统一身份，并按声明顺序追加其他来源。
+
+    :param owner: 持有当前插件注册表与订阅预算的搜索链
+    :param contexts: 已匹配和排序的站点结果，原顺序与下载信息保持不变
+    :param media: 已补全的目标或仅携带用户关键词的临时媒体
+    :param sites: 显式选择站点时只投影原有结果
+    :param season: 目标季号，未指定时沿用媒体绑定的季号
+    :param raw_title: 关键词查询不绑定媒体身份
+    :param first_page: 只在初次请求检索无分页能力的扩展来源
+    :return: 新增的候选数，不含原有种子
+    """
+    if not isinstance(media, MediaInfo) or not project_search_torrents(owner, contexts, media.type):
+        return 0
+    if sites or not first_page or not media.title:
+        return 0
+    resources = await search_resources(
+        media, registry=owner.pluginmanager.resource_registry, raw_title=raw_title,
+        season=season if season is not None else media.season,
+    )
+    contexts.extend(
+        Context(
+            resource=resource, resource_source="search", media_info=None if raw_title else media,
+            media_info_is_target=not raw_title, match_source=resource.media_source or "unknown",
+        )
+        for resource in resources
+    )
+    return len(resources)
 
 
 def _keyword_delay(owner: _SearchOwnerBase, search_count: int) -> int:
@@ -168,7 +229,10 @@ def _search_resolution(owner: _SearchOwnerBase, plan: MediaSearchPlan) -> Genera
             break
     if not parsed:
         contexts = yield _SearchStep("parse", _result_params(plan, mediainfo, torrents, season_episodes, counts))
-    return _SearchOutcome(contexts, candidate_count=len(torrents), counts=dict(counts))
+    return _SearchOutcome(
+        contexts, candidate_count=len(torrents), counts=dict(counts), media=mediainfo,
+        season=next(iter(season_episodes)) if season_episodes and len(season_episodes) == 1 else None,
+    )
 
 
 def _candidate_contexts(mediainfo: MediaInfo | MusicInfo, torrents: List[TorrentInfo]) -> List[Context]:
@@ -249,7 +313,13 @@ class SearchExecutionOwner:
             try:
                 step = flow.send(response)
             except StopIteration as completed:
-                for event in SearchExecutionOwner._completion_events(cast(_SearchOutcome, completed.value), streaming):
+                outcome = cast(_SearchOutcome, completed.value)
+                if not plan.candidate_filter and not plan.filter_params:
+                    added = await merge_search_resources(
+                        owner, outcome.contexts, outcome.media, sites=plan.sites, season=outcome.season,
+                    )
+                    outcome = replace(outcome, candidate_count=outcome.candidate_count + added)
+                for event in SearchExecutionOwner._completion_events(outcome, streaming):
                     yield event
                 return
             if step.kind == "recognize":

@@ -5,7 +5,9 @@
 from typing import Annotated, Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Discriminator, Field, PrivateAttr, RootModel, Tag, model_validator
+from pydantic import field_validator as _field_validator
 
+from app.domain.resources import Resource as _Resource
 from app.schemas.category import ClassificationFactValue, ClassificationResult
 from app.schemas.common import JsonData
 from app.schemas.media import OptionalMediaIdentityMixin
@@ -454,6 +456,9 @@ class Context(BaseModel):
     meta_info: Optional[Union[MusicMeta, MetaInfo]] = Field(default=None, description="元数据")
     media_info: Optional[Union[MusicInfo, MediaInfo]] = Field(default=None, description="媒体信息")
     torrent_info: Optional[TorrentInfo] = Field(default=None, description="种子信息")
+    resource: Optional[_Resource] = Field(
+        default=None, exclude_if=lambda value: value is None, description="统一资源候选；仅供展示与选择，不代表获取授权",
+    )
     resource_source: Optional[str] = Field(default="unknown", description="候选资源来源：rss、spider、search、unknown")
     match_source: Optional[str] = Field(default="unknown", description="候选匹配来源：MediaSource 枚举值、title、unknown")
     candidate_recognized: Optional[bool] = Field(default=False, description="候选自身是否已经识别出有效媒体 ID")
@@ -464,6 +469,16 @@ class Context(BaseModel):
     subscription_download: Optional[Dict[str, JsonData]] = Field(default=None, description="本次订阅提交类型、全集洗版模式及新增和升级集数；旧记录或非订阅下载为空")
     origin_media: Optional[Dict[str, JsonData]] = Field(default=None, description="主身份转换为 TMDB 前保留的原媒体来源与原生标识；未转换时为空")
     music_track_keys: Optional[List[str]] = Field(default=None, description="下载层从种子文件清单提取的稳定音轨键，供专辑订阅跨轮次累计下载进度")
+
+    @_field_validator("resource", mode="before")
+    @classmethod
+    def _restore_resource_episodes(cls, value: Any) -> Any:
+        """
+        JSON 数组在缓存读回后为列表，仅还原集号元组，其他字段仍由资源契约严格校验。
+        """
+        if isinstance(value, dict) and isinstance(value.get("episodes"), list):
+            return {**value, "episodes": tuple(value["episodes"])}
+        return value
 
 
 class MediaPerson(BaseModel):

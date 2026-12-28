@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from unittest.mock import Mock
 
 import pytest
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_serializer
 
 from app.sdk import plugin as sdk_plugin
 from app.sdk.resources import (
@@ -118,7 +118,10 @@ async def test_two_sources_can_deliver_one_movie_with_distinct_resource_identiti
     两个来源可复用同一局部编号。媒体身份相同，但应分别保留异步任务和同步文件。
     """
     query = SearchRequest(query="示例电影", media_source="tmdb", media_type="movie", media_id="101")
-    common = dict(resource_id="item-1", title=query.query, **query.model_dump(exclude={"query"}))
+    common = dict(
+        resource_id="item-1", title=query.query,
+        **query.model_dump(include={"media_source", "media_type", "media_id"}),
+    )
     plugins = (
         _Plugin(
             _TORRENT,
@@ -283,3 +286,24 @@ def test_delivery_files_are_unique_relative_paths(files: tuple[str, ...]) -> Non
     """
     with pytest.raises(ValidationError):
         AcquisitionResult(status=AcquisitionStatus.COMPLETED, files=files)
+
+
+def test_attribute_serializer_cannot_change_candidate_shape() -> None:
+    """
+    插件有权自定义属性序列化，但不得突破候选通用契约的字典约束。
+    """
+    class InvalidAttributes(ResourceSchema):
+        """
+        模拟在导出时错误地返回一维列表。
+        """
+
+        @model_serializer
+        def export(self) -> list[str]:
+            """
+            将无字段模型输出为列表，检验宿主的出站校验。
+            """
+            return ["invalid"]
+
+    declared = ResourceType(type_id="video.clip", name="视频", attributes=InvalidAttributes)
+    with pytest.raises(ValidationError):
+        declared.validate_resource(Resource.model_validate(_CLIP))

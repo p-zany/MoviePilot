@@ -188,9 +188,12 @@ class SearchCacheOwner(_SearchOwnerBase):
 
     async def _async_save_results(self, results: List[Context]) -> None:
         """
-        通过搜索状态 owner 保存异步资源结果，统一结果发布边界。
+        为旧搜索结果接口和种子推荐保存共享结果。完整混合结果仅进入所属用户的快照。
+
+        :param results: 本次最终结果；仅命中扩展来源时也写入空列表，清除上次种子
         """
-        await self._search_state().async_save_results(results)
+        shared = [item for item in results if item.resource is None or item.torrent_info is not None]
+        await self._search_state().async_save_results(shared)
 
     async def _async_save_subtitles(self, subtitles: List[SubtitleInfo]) -> None:
         """
