@@ -19,11 +19,13 @@ from app.domain.search import search_page_signature, search_resource_id
 from app.runtime.extensions.plugin.resources import RegisteredSource, ResourceRegistry
 from app.runtime.log import bind_plugin_instance, logger
 from app.schemas.media import resolve_media_identity
-from app.schemas.types import MediaType
+from app.schemas.types import MediaSource, MediaType
 
 # 含排队在内的单轮等待上限，避免慢源让整页结果一直不能交付。
 _SOURCE_TIMEOUT_SECONDS = 20.0
 _MAX_ACTIVE_SOURCES = 4
+# 与电影资源下载请求的来源内编号长度上限一致。超长编号仍可用于展示。
+_MAX_DOWNLOAD_RESOURCE_ID_LENGTH = 256
 # 除类型校验外，拒绝扩展属性中常见的凭据字段和传输地址。来源只需提供稳定标识。
 _PRIVATE_FIELD = re.compile(
     r"(?:cookie|authorization|password|passkey|secret|token|ticket|api[_-]?key|signature|enclosure)$", re.I
@@ -177,6 +179,29 @@ def _validate(source: RegisteredSource, request: SearchRequest, value: object) -
     return None
 
 
+def _downloadable_types(
+    registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, items: Sequence[Resource],
+) -> set[str]:
+    """
+    仅针对 TMDb 单部电影详情，按候选类型核对本批次的同步交付能力。
+
+    :return: 可展示下载入口的类型。获取方声明异常时保留检索结果，提交时由下载链独立鉴权。
+    """
+    if (
+        request.media_source != MediaSource.TMDB.value or request.media_type != MediaType.MOVIE.value
+        or not re.fullmatch(r"[1-9][0-9]{0,8}", request.media_id or "") or request.season is not None
+    ):
+        return set()
+    available: set[str] = set()
+    for type_id in {item.type_id for item in items}:
+        try:
+            if registry.staged_provider(source, type_id) is not None:
+                available.add(type_id)
+        except Exception:  # noqa: BLE001
+            logger.debug(f"来源 {source.source_id} 的 {type_id} 获取方不可用")
+    return available
+
+
 async def _search_source(
     registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, limit: asyncio.Semaphore,
 ) -> list[Resource]:
@@ -194,7 +219,18 @@ async def _search_source(
                     return []
                 if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
                     return []
-                return [candidate for item in items if (candidate := _validate(source, request, item))]
+                candidates = [candidate for item in items if (candidate := _validate(source, request, item))]
+                available = _downloadable_types(registry, source, request, candidates)
+                # 始终覆盖插件自报的注册批次和下载能力。最终合并前还要复查注册是否仍有效。
+                return [
+                    item.model_copy(update={
+                        "registration_id": source.registration_id,
+                        "can_download": (
+                            item.type_id in available and len(item.resource_id) <= _MAX_DOWNLOAD_RESOURCE_ID_LENGTH
+                        ),
+                    })
+                    for item in candidates
+                ]
     # 单个来源超时或失败不取消其它来源，调用方的取消仍向上传播。
     except Exception as error:  # noqa: BLE001
         logger.warning(f"资源来源 {source.source_id} 检索失败：{type(error).__name__}")
@@ -235,7 +271,5 @@ async def search_resources(
         if isinstance(batch, BaseException) or not registry.is_current(source):
             continue
         for item in batch:
-            # 始终覆盖插件自报的注册标识；重载后缓存快照不能转交给新实例。
-            stamped = item.model_copy(update={"registration_id": source.registration_id})
-            unique.setdefault((item.type_id, item.source_id, item.resource_id), stamped)
+            unique.setdefault((item.type_id, item.source_id, item.resource_id), item)
     return list(unique.values())

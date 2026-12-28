@@ -399,6 +399,8 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 
 - `resource.type_id`、`source_id` 和 `resource_id` 共同标识版本。同片不同版本可以共享媒体编号。
 - `title`、`duration_seconds`、`resolution` 和 `attributes` 用于展示。详情查询的候选还带有媒体身份。
+- 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示可用的电影资源下载操作。
+  字段缺省或为 `false` 时只展示候选。该提示反映检索时的能力，不能代替提交时的权限和来源核验。
 - 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
   不可送入种子下载接口。检索返回的对象不授予下载权限。
 

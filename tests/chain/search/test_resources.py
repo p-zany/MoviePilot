@@ -37,6 +37,16 @@ def _source(name: str, *items: Resource) -> SimpleNamespace:
     return SimpleNamespace(source_id=name, type_ids=(_VIDEO.type_id,), search=AsyncMock(return_value=items))
 
 
+def _provider(name: str = "demo.strm") -> SimpleNamespace:
+    """
+    声明同步交付协议，检索时不允许调用获取或确认方法。
+    """
+    return SimpleNamespace(
+        provider_id=name, type_ids=(_VIDEO.type_id,), library_root="/movies",
+        acquire=AsyncMock(), finalize=AsyncMock(),
+    )
+
+
 def _registry(*sources: SimpleNamespace) -> ResourceRegistry:
     """
     注册同一个插件发布的多个检索源，它们无权返回仅声明但不支持的其它类型。
@@ -84,7 +94,7 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
     first = _source(
         "first",
         *(video.model_copy(update={"resource_id": f"invalid-{i}", **data}) for i, data in enumerate(bad)),
-        video.model_copy(update={"registration_id": "forged"}),
+        video.model_copy(update={"registration_id": "forged", "can_download": True}),
         video.model_copy(update={"title": "重复"}), video.model_copy(update={"resource_id": "two"}),
     )
     second = _source("second", video.model_copy(update={"source_id": "second"}))
@@ -96,8 +106,84 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
         ("first", "one"), ("first", "two"), ("second", "one"),
     ]
     assert items[0].registration_id == registry.source_snapshot()[0].registration_id
+    assert all(not item.can_download and "can_download" not in item.model_dump() for item in items)
     assert all(item.title == video.title and item.media_id == "123" for item in items)
     assert all(item.attributes == {"channel": "资料馆", "verified": False, "labels": []} for item in items)
+
+
+@pytest.mark.asyncio
+async def test_download_hint_tracks_current_provider_without_acquiring() -> None:
+    """
+    当前注册提供唯一同步获取方时才提示可下载。重载前的声明和超长编号不能开启下载。
+    """
+    video = _video()
+    source = _source("first", video, video.model_copy(update={"resource_id": "x" * 257}))
+    provider = _provider()
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(provider,)))
+    first, long_id = await resources.search_resources(_movie(), registry=registry)
+    assert first.model_dump(mode="json")["can_download"] is True
+    assert Resource.model_validate_json(first.model_dump_json()).can_download
+    assert not video.can_download and not long_id.can_download
+    for providers in ((provider, _provider("alternate")), ()):
+        registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=providers))
+        updated, _ = await resources.search_resources(_movie(), registry=registry)
+        assert updated.registration_id != first.registration_id
+        assert not updated.can_download
+    provider.acquire.assert_not_awaited()
+    provider.finalize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["title", "douban", "series", "invalid_id"])
+async def test_download_hint_requires_tmdb_movie_details(query: str) -> None:
+    """
+    关键词、其它资料来源和剧集都只显示结果，不能靠候选自报的电影身份获得下载入口。
+    """
+    media = _movie()
+    if query == "douban":
+        media.media_source = MediaSource.Douban
+    elif query == "series":
+        media.type = MediaType.TV
+    elif query == "invalid_id":
+        media.media_id = "1234567890"
+    item = _video().model_copy(update={
+        "media_source": media.media_source.value, "media_type": media.type.value,
+        "media_id": media.media_id, "can_download": True,
+    })
+    source = _source("first", item)
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    result, = await resources.search_resources(media, raw_title=query == "title", registry=registry)
+    assert not result.can_download
+
+
+@pytest.mark.asyncio
+async def test_broken_download_capability_keeps_other_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    获取方属性异常时保留展示信息，不影响同一来源的其它类型，不记录插件异常正文。
+    """
+    other = _video().model_copy(update={"type_id": _OTHER.type_id, "attributes": {}})
+    source = _source("first", other, _video())
+    source.type_ids = (_OTHER.type_id, _VIDEO.type_id)
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO, _OTHER), sources=(source,), providers=(_provider(),)))
+    lookup = registry.staged_provider
+
+    def broken(registered, type_id):
+        """
+        模拟某个类型的获取方在读取声明时出错。
+        """
+        if type_id == _OTHER.type_id:
+            raise ValueError("private")
+        return lookup(registered, type_id)
+
+    log = Mock()
+    monkeypatch.setattr(resources, "logger", log)
+    monkeypatch.setattr(registry, "staged_provider", broken)
+    readonly, available = await resources.search_resources(_movie(), registry=registry)
+    assert not readonly.can_download and available.can_download
+    assert "private" not in str(log.mock_calls)
 
 
 @pytest.mark.asyncio
@@ -244,6 +330,7 @@ def test_builtin_bt_preserves_ids_across_url_changes_and_distinguishes_sites() -
     first = resources.torrent_resource(context)
     assert first and (first.type_id, first.source_id) == ("bt.torrent", "builtin.bt")
     assert first.media_id == "123" and first.title == "镜子"
+    assert "can_download" not in first.model_dump()
     torrent.enclosure = "https://example.invalid/changed"
     assert first == resources.torrent_resource(context)
     assert not any(value in first.model_dump_json() for value in ["private", "副标题", "example.invalid"])

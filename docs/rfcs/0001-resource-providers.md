@@ -59,6 +59,8 @@ def get_capabilities(self) -> ResourceCapabilities:
 
 宿主按本次调用的来源、声明类型、扩展属性、媒体身份与指定季号逐条校验。类型、来源、来源内编号相同的候选只保留首条。不同版本和不同来源的同一编号各自保留。宿主拒绝常见凭据字段与包含传输地址的候选，来源仍须只提供可公开展示的数据。结果结构和用户缓存见[搜索接口](../mcp-api.md#多来源资源搜索)。
 
+宿主覆盖插件自报的 `registration_id` 和 `can_download`。只有 TMDb 单部电影详情搜索中，候选满足电影下载请求的身份约束且本次注册有唯一匹配的同步交付方时，才返回 `can_download=true`。缺省时按只读展示扩展候选。该提示与账号权限无关，客户端不应将其回传。内置种子继续沿用原有下载选项。
+
 ### 交付与结算
 
 `ResourceSource.search(SearchRequest)` 异步返回候选序列，空序列表示未命中。只有宿主批准的手动操作或订阅任务才可调用 `AcquisitionProvider.acquire(AcquisitionRequest)`。提供者按请求标识保证幂等。回执 `AcquisitionResult` 的三种载荷互斥。

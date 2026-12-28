@@ -120,6 +120,10 @@ class Resource(_MediaSelection):
         default=None, exclude_if=lambda value: value is None,
         description="宿主写入的来源注册批次，重载后须重新检索，不能作为授权凭据",
     )
+    can_download: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="检索时宿主可为该候选提供电影资源下载入口，仅作展示，不代表用户有权下载",
+    )
 
 
 class ResourceType(_Contract):
