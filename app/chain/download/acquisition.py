@@ -1,14 +1,15 @@
 """
-从账号最近一次搜索快照恢复单部电影版本，调度同一注册批次的同步交付。
+从用户详情搜索或已授权订阅中取得电影或单集版本，调度同一注册批次的同步交付。
 """
 
 import asyncio
 import hashlib
+import inspect
 import os
 import shutil
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from typing import Optional
@@ -18,6 +19,7 @@ import anyio
 from app.application.history import get_download_owner
 from app.chain.download.delivery import deliver_resource
 from app.chain.search import SearchChain
+from app.chain.search.resources import resource_selection
 from app.domain.resources import (
     AcquisitionRequest,
     AcquisitionResult,
@@ -36,37 +38,37 @@ from app.schemas.search import SearchLastContextData
 
 _ACQUIRE_TIMEOUT_SECONDS = 30.0
 _FINALIZE_TIMEOUT_SECONDS = 15.0
-# 同一部电影的多个版本可能解析到同一目标，不能并行整理。持久幂等由交付历史核验。
-_inflight: set[str] = set()
+# 同一部作品的不同版本或单集可能写入相同文件或剧集资料，须串行整理。
+_inflight: set[tuple[str, str]] = set()
 _guard = threading.Lock()
 
 
 def _candidate(selection: ResourceDownloadRequest, snapshot: SearchLastContextData) -> Optional[Resource]:
     """
-    要求请求参数、宿主目标资料与唯一候选三者一致。拒绝标题搜索、种子和带季集的资源。
+    要求请求参数、宿主目标资料与唯一候选三者一致。拒绝标题搜索、种子和超出查询范围的季集。
     """
     params = snapshot.params
     if (
         params.get("result_type") != "torrent" or params.get("media_source") != selection.media_source
         or params.get("media_id") != selection.media_id or params.get("type") not in ("", selection.media_type)
-        or params.get("season") or params.get("episode")
+        or (params.get("season") not in ("", None) and str(params["season"]) != str(selection.season))
+        or (params.get("episode") not in ("", None) and tuple(map(str, selection.episodes)) != (str(params["episode"]),))
     ):
         return None
-    identity = selection.model_dump()
     matches = [
         row for row in snapshot.results
         if isinstance(row, Context) and row.resource is not None
-        and all(getattr(row.resource, key) == value for key, value in identity.items())
+        and resource_selection(row.resource) == selection
     ]
     if len(matches) != 1:
         return None
     row = matches[0]
     media, resource = row.media_info, row.resource
     if (
-        not resource or resource.season is not None or resource.episodes or row.torrent_info
+        not resource or row.torrent_info
         or row.resource_source != "search" or not row.media_info_is_target or not isinstance(media, MediaInfo)
         or media.media_source != selection.media_source or media.media_id != selection.media_id
-        or media.type != selection.media_type
+        or media.type != selection.media_type or media.episode_group
     ):
         return None
     return resource
@@ -86,10 +88,11 @@ class _Stage:
     暂存期间持有原目录的文件描述符，防止目录被换掉后按原路径使用或删除其他文件。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, authorized: Optional[Callable[[], bool]]) -> None:
         """
         目录在线程中创建；即使创建期间取消，调用方也能在收尾时取得原目录。
         """
+        self.authorized = authorized
         self.acquiring = False
         self.cancelled = threading.Event()
         self.path: Optional[Path] = None
@@ -171,7 +174,13 @@ async def _dispatch(
             and provider.library_root == library_root and stage.intact()
         )
 
-    async def finalize(success: bool) -> None:
+    def can_deliver() -> bool:
+        """
+        订阅有效性检查可能读取数据库，只在整理线程调用。
+        """
+        return (stage.authorized is None or stage.authorized()) and current()
+
+    async def finalize(success: bool, target: Optional[Path] = None) -> None:
         """
         只通知一次终态。确认出错时禁止发布下载成功，允许重试相同的请求编号。
         """
@@ -181,19 +190,29 @@ async def _dispatch(
         finished = True
         with bind_plugin_instance(source.plugin_id):
             async with asyncio.timeout(_FINALIZE_TIMEOUT_SECONDS) as deadline:
-                await provider.finalize(request.model_copy(deep=True), committed=success)
+                if success and request.resource.episodes:
+                    if target is None:
+                        raise ValueError("剧集缺少已核实的目标")
+                    await provider.finalize(request.model_copy(deep=True), committed=True, destination=str(target))
+                else:
+                    await provider.finalize(request.model_copy(deep=True), committed=success)
         if deadline.expired():
             raise TimeoutError
         committed = success
 
-    def commit() -> None:
+    def commit(target: Path) -> None:
         """
         整理线程通过 AnyIO 回到原事件循环确认，等待确认完成后才能写入下载历史。
         """
-        anyio.from_thread.run(finalize, True)
-        if not current():
+        if not can_deliver():
+            raise ValueError("资源交付已失效")
+        anyio.from_thread.run(finalize, True, target)
+        if not can_deliver():
             raise ValueError("确认期间资源已失效")
 
+    if stage.authorized is not None and not await _worker(stage.authorized):
+        return False
+    # 查询账号期间可能发生停用或重载，实际调用前再次核实同一批次。
     if not isinstance(library_root, str) or not Path(library_root).is_absolute() or not current():
         return False
     try:
@@ -207,7 +226,7 @@ async def _dispatch(
         if deadline.expired() or not current():
             return False
         delivered = await _worker(partial(
-            deliver_resource, request, result, library_root=library_root, is_current=current, commit=commit,
+            deliver_resource, request, result, library_root=library_root, is_current=can_deliver, commit=commit,
         ))
         return delivered is True and committed and current()
     finally:
@@ -219,7 +238,7 @@ async def _acquire(
     registry: ResourceRegistry, selection: ResourceDownloadRequest, candidate: Resource, stage: _Stage,
 ) -> Optional[str]:
     """
-    仅使用搜索时注册的来源和类型。请求编号只取六项稳定身份，重载后重新搜索仍可复用历史。
+    同一版本、媒体和季集共用稳定身份。电影仍按原六项计算，重载后重新搜索可复用历史。
     """
     source = next((
         item for item in registry.source_snapshot()
@@ -227,6 +246,9 @@ async def _acquire(
     ), None)
     if not source:
         return None
+    if stage.authorized is not None:
+        if not inspect.iscoroutinefunction(getattr(source.source, "search_subscription", None)):
+            return None
     provider = registry.staged_provider(source, candidate.type_id)
     if provider is None:
         return None
@@ -244,30 +266,74 @@ async def _acquire(
 
 async def acquire_resource(selection: ResourceDownloadRequest, *, user_id: int) -> Optional[str]:
     """
-    获取当前管理员本人搜索过的电影资源。同一电影并发请求直接拒绝，失败后可重新提交。
+    获取当前管理员本人搜索过的电影或单集。同一作品并发请求直接拒绝，失败后可重新提交。
 
-    :param selection: API 严格校验的资源和电影身份
+    :param selection: API 严格校验的资源、媒体和季集身份
     :param user_id: 宿主认证的真实账号主键，不接受客户端指定
     :return: 已落盘且核实历史的下载编号，失败或快照失效时返回空
     """
     if not get_download_owner() or user_id <= 0:
         return None
+
+    async def resolve() -> tuple[ResourceRegistry, Optional[Resource]]:
+        """
+        仅从当前管理员的最近搜索快照恢复版本，不能由请求传入候选。
+        """
+        search = SearchChain()
+        candidate = _candidate(selection, await search.async_last_search_context(user_id))
+        return search.pluginmanager.resource_registry, candidate
+
+    return await _run(selection, resolve)
+
+
+async def acquire_subscription_resource(
+    candidate: Resource, *, registry: ResourceRegistry, is_current: Callable[[], bool],
+) -> Optional[str]:
+    """
+    提交本轮已匹配且经授权的订阅资源，复用手动交付的串行保护与历史。
+
+    :param candidate: 订阅链从专用来源选出的唯一候选
+    :param registry: 订阅检索所用的当前注册表
+    :param is_current: 在线程中核实订阅状态、归属和权限是否仍有效
+    :return: 核实落盘和历史后的下载编号，拒绝、失败或失效时返回空
+    """
+    selection = resource_selection(candidate)
+    if not selection or not candidate.can_download or not get_download_owner():
+        return None
+
+    async def resolve() -> tuple[ResourceRegistry, Optional[Resource]]:
+        """
+        复用本轮订阅候选，不读取用户的手动搜索记录。
+        """
+        return registry, candidate
+
+    return await _run(selection, resolve, is_current)
+
+
+async def _run(
+    selection: ResourceDownloadRequest,
+    resolve: Callable[[], Awaitable[tuple[ResourceRegistry, Optional[Resource]]]],
+    authorized: Optional[Callable[[], bool]] = None,
+) -> Optional[str]:
+    """
+    串行化同一作品的手动与订阅请求，并将暂存生命周期托管给宿主。
+    """
+    key = (selection.media_type, selection.media_id)
     with _guard:
-        if selection.media_id in _inflight:
+        if key in _inflight:
             return None
-        _inflight.add(selection.media_id)
-    stage = _Stage()
+        _inflight.add(key)
+    stage = _Stage(authorized)
 
     async def execute() -> Optional[str]:
         """
         整个暂存生命周期由一个宿主任务持有，避免关机时拒收清理任务或报告携带敏感信息的异常。
         """
         try:
-            search = SearchChain()
-            candidate = _candidate(selection, await search.async_last_search_context(user_id))
+            registry, candidate = await resolve()
             if candidate is None or stage.cancelled.is_set():
                 return None
-            return await _acquire(search.pluginmanager.resource_registry, selection, candidate, stage)
+            return await _acquire(registry, selection, candidate, stage)
         except Exception as error:  # noqa: BLE001
             logger.warning(f"资源获取未完成（{type(error).__name__}）")
             return None
@@ -289,4 +355,4 @@ async def acquire_resource(selection: ResourceDownloadRequest, *, user_id: int) 
             raise
     finally:
         with _guard:
-            _inflight.discard(selection.media_id)
+            _inflight.discard(key)

@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import inspect
 import re
 from collections.abc import Sequence
 from typing import Optional, TypedDict
@@ -18,14 +19,13 @@ from app.domain.resources import (
 from app.domain.search import search_page_signature, search_resource_id
 from app.runtime.extensions.plugin.resources import RegisteredSource, ResourceRegistry
 from app.runtime.log import bind_plugin_instance, logger
+from app.schemas.download import ResourceDownloadRequest
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
 # 含排队在内的单轮等待上限，避免慢源让整页结果一直不能交付。
 _SOURCE_TIMEOUT_SECONDS = 20.0
 _MAX_ACTIVE_SOURCES = 4
-# 与电影资源下载请求的来源内编号长度上限一致。超长编号仍可用于展示。
-_MAX_DOWNLOAD_RESOURCE_ID_LENGTH = 256
 # 除类型校验外，拒绝扩展属性中常见的凭据字段和传输地址。来源只需提供稳定标识。
 _PRIVATE_FIELD = re.compile(
     r"(?:cookie|authorization|password|passkey|secret|token|ticket|api[_-]?key|signature|enclosure)$", re.I
@@ -123,7 +123,9 @@ def torrent_resource(context: Context) -> Optional[Resource]:
     return candidate if _is_public(candidate.model_dump(mode="json")) else None
 
 
-def _request(media: MediaInfo, season: Optional[int], raw_title: bool) -> Optional[SearchRequest]:
+def _request(
+    media: MediaInfo, season: Optional[int], raw_title: bool, episodes: tuple[int, ...] = (),
+) -> Optional[SearchRequest]:
     """
     关键词搜索不冒充已识别媒体；详情搜索只传递检索必要的字段。
     """
@@ -133,12 +135,12 @@ def _request(media: MediaInfo, season: Optional[int], raw_title: bool) -> Option
     if raw_title:
         return SearchRequest(query=title)
     identity = _identity(media)
-    if not identity:
+    if not identity or (media.type == MediaType.TV and media.episode_group):
         return None
     director, original_director = _director(media)
     year = str(media.year or "")
     return SearchRequest(
-        query=title, season=season, **identity,
+        query=title, season=season, episodes=episodes, **identity,
         year=int(year) if re.fullmatch(r"[12][0-9]{3}", year) else None,
         original_title=_text(media.original_title), en_title=_text(media.en_title),
         director=director, original_director=original_director,
@@ -157,7 +159,9 @@ def _matches(request: SearchRequest, candidate: Resource) -> bool:
         return False
     if candidate.media_type == MediaType.MOVIE.value and candidate.season is not None:
         return False
-    return request.season is None or request.season == candidate.season
+    if request.season is not None and request.season != candidate.season:
+        return False
+    return not request.episodes or (len(candidate.episodes) == 1 and candidate.episodes[0] in request.episodes)
 
 
 def _validate(source: RegisteredSource, request: SearchRequest, value: object) -> Optional[Resource]:
@@ -179,18 +183,29 @@ def _validate(source: RegisteredSource, request: SearchRequest, value: object) -
     return None
 
 
+def resource_selection(item: Resource) -> Optional[ResourceDownloadRequest]:
+    """
+    用下载接口的同一份身份约束判断候选，保留无法直接交付的只读结果。
+
+    :param item: 已按来源类型校验的资源候选
+    :return: 可提交的电影或单集身份，缺失身份或多集包返回空
+    """
+    try:
+        identity = item.model_dump(include=set(ResourceDownloadRequest.model_fields), exclude_defaults=True)
+        return ResourceDownloadRequest.model_validate(identity)
+    except ValueError:
+        return None
+
+
 def _downloadable_types(
     registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, items: Sequence[Resource],
 ) -> set[str]:
     """
-    仅针对 TMDb 单部电影详情，按候选类型核对本批次的同步交付能力。
+    仅在详情检索时按候选类型核对本批次的同步交付能力。
 
     :return: 可展示下载入口的类型。获取方声明异常时保留检索结果，提交时由下载链独立鉴权。
     """
-    if (
-        request.media_source != MediaSource.TMDB.value or request.media_type != MediaType.MOVIE.value
-        or not re.fullmatch(r"[1-9][0-9]{0,8}", request.media_id or "") or request.season is not None
-    ):
+    if request.media_source != MediaSource.TMDB.value:
         return set()
     available: set[str] = set()
     for type_id in {item.type_id for item in items}:
@@ -204,6 +219,7 @@ def _downloadable_types(
 
 async def _search_source(
     registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, limit: asyncio.Semaphore,
+    *, subscription: bool,
 ) -> list[Resource]:
     """
     在请求的并发与时间限制内调用一个来源；等待名额期间被停用的实例不能再调用。
@@ -213,7 +229,13 @@ async def _search_source(
             if not registry.is_current(source):
                 return []
             with bind_plugin_instance(source.plugin_id):
-                items = await source.source.search(request)
+                if subscription:
+                    method = getattr(source.source, "search_subscription", None)
+                    if not inspect.iscoroutinefunction(method):
+                        return []
+                    items = await method(request)
+                else:
+                    items = await source.source.search(request)
                 # 插件可能捕获取消后自行返回；逾期或已卸载的实例不再执行其属性校验器。
                 if deadline.expired() or not registry.is_current(source):
                     return []
@@ -226,7 +248,7 @@ async def _search_source(
                     item.model_copy(update={
                         "registration_id": source.registration_id,
                         "can_download": (
-                            item.type_id in available and len(item.resource_id) <= _MAX_DOWNLOAD_RESOURCE_ID_LENGTH
+                            item.type_id in available and resource_selection(item) is not None
                         ),
                     })
                     for item in candidates
@@ -248,28 +270,63 @@ async def search_resources(
     :param season: 用户选择的季号，零表示特别篇
     :param raw_title: 是否为未绑定媒体身份的关键词检索
     :param registry: 当前处理链注入的资源注册表
-    :return: 以类型、来源和来源内编号去重的有效资源
+    :return: 按类型、来源、来源内编号和季集去重的有效资源
     """
     if registry is None or current_activity_run() is not None:
-        return []
-    sources = registry.source_snapshot()
-    if not sources:
         return []
     try:
         request = _request(media, season, raw_title)
     except ValueError:
         return []
-    if not request:
+    return await _search(registry, request, subscription=False) if request else []
+
+
+async def search_subscription_resources(
+    media: MediaInfo, *, season: Optional[int], episodes: tuple[int, ...], registry: ResourceRegistry,
+) -> list[Resource]:
+    """
+    仅向显式支持自动匹配的来源申请订阅需要的电影或缺集，绝不回退到普通手动搜索。
+
+    :param media: 宿主确认的订阅目标
+    :param season: 电视剧季号，电影留空
+    :param episodes: 本次允许补齐的具体集号，电影为空
+    :param registry: 当前订阅链注入的资源注册表
+    :return: 具备当前交付能力的候选，仍须由订阅链核实权限和选择唯一版本
+    """
+    if media.type == MediaType.TV:
+        if season is None or not episodes:
+            return []
+    elif media.type != MediaType.MOVIE or season is not None or episodes:
+        return []
+    try:
+        request = _request(media, season, False, episodes)
+    except ValueError:
+        return []
+    if not request or request.media_source != MediaSource.TMDB.value:
+        return []
+    items = await _search(registry, request, subscription=True)
+    return [item for item in items if item.can_download]
+
+
+async def _search(
+    registry: ResourceRegistry, request: SearchRequest, *, subscription: bool,
+) -> list[Resource]:
+    """
+    手动与订阅共用并发上限、注册快照和候选校验，按版本和季集身份去重。
+    """
+    sources = registry.source_snapshot()
+    if not sources:
         return []
     limit = asyncio.Semaphore(_MAX_ACTIVE_SOURCES)
     batches = await asyncio.gather(
-        *(_search_source(registry, source, request, limit) for source in sources), return_exceptions=True,
+        *(_search_source(registry, source, request, limit, subscription=subscription) for source in sources),
+        return_exceptions=True,
     )
-    unique: dict[tuple[str, str, str], Resource] = {}
+    unique: dict[tuple[str, str, str, Optional[int], tuple[int, ...]], Resource] = {}
     for source, batch in zip(sources, batches, strict=True):
         # 快源返回后，其它来源可能仍在等待，此时也可能发生重载。
         if isinstance(batch, BaseException) or not registry.is_current(source):
             continue
         for item in batch:
-            unique.setdefault((item.type_id, item.source_id, item.resource_id), item)
+            unique.setdefault((item.type_id, item.source_id, item.resource_id, item.season, item.episodes), item)
     return list(unique.values())

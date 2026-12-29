@@ -264,6 +264,7 @@ def test_subscribe_chain_package_has_single_responsibility_owners() -> None:
         "query.py",
         "reconcile.py",
         "refresh.py",
+        "resources.py",
         "search.py",
         "searchtask.py",
     }

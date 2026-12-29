@@ -1,5 +1,5 @@
 """
-用受控的搜索快照和获取方检查电影交付调度。整理链的文件及历史写入另行验证。
+用受控的搜索快照和获取方检查手动与订阅交付调度。整理链的文件及历史写入另行验证。
 """
 
 import asyncio
@@ -63,7 +63,7 @@ def movie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert library_root == str(tmp_path) and is_current()
         assert Path(request.staging_dir).is_dir() and not Path(request.staging_dir).stat().st_mode & 0o077
         assert result == _COMPLETE and request.resource.title == "影片"
-        commit()
+        commit(tmp_path / "target.strm")
         return True
 
     delivery = Mock(side_effect=deliver)
@@ -89,6 +89,8 @@ async def test_only_live_snapshot_can_be_retried_with_same_history_key(movie) ->
     """
     first = await _submit()
     assert first and re.fullmatch("resource:[a-f0-9]{64}", first)
+    # 新增季集身份不能改变旧电影的请求编号。
+    assert first == "resource:4d6c956b158537a8c82620cc11022fbe6174659fc4a416794be96423e7daf782"
     movie.load.assert_awaited_once_with(7)
     request = movie.provider.acquire.await_args.args[0]
     movie.provider.finalize.assert_awaited_once_with(request, committed=True)
@@ -352,3 +354,110 @@ async def test_missing_directory_flags_reject_before_stage_creation(movie, monke
     assert await _submit() is None
     create.assert_not_called()
     movie.provider.acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_and_subscription_share_episode_identity_and_verified_destination(movie, tmp_path) -> None:
+    """
+    单集绑定要求与详情搜索同季同集。自动重试复用交付键，不读取网页用户缓存。
+    """
+    selection = ResourceDownloadRequest.model_validate({
+        **_SELECTION.model_dump(), "media_type": "电视剧", "season": 0, "episodes": [2],
+    })
+    movie.snapshot.params.update(type="电视剧", season="0")
+    movie.row.media_info.type = "电视剧"
+    movie.row.resource = movie.row.resource.model_copy(update={**selection.model_dump(), "can_download": True})
+    movie.load.return_value = SearchLastContextData.model_validate_json(movie.snapshot.model_dump_json())
+    for invalid in ({"season": 1}, {"episodes": (1,)}):
+        assert await _submit(selection.model_copy(update=invalid)) is None
+    movie.load.return_value.params["season"] = "1"
+    assert await _submit(selection) is None
+    movie.load.return_value.params.update(season="0", episode="1")
+    assert await _submit(selection) is None
+    movie.provider.acquire.assert_not_awaited()
+    movie.load.return_value.params["episode"] = "2"
+    delivered = await _submit(selection)
+    assert delivered
+    movie.provider.finalize.assert_awaited_once_with(
+        movie.provider.acquire.await_args.args[0], committed=True, destination=str(tmp_path / "target.strm"),
+    )
+    movie.load.reset_mock()
+    movie.capabilities.sources[0].search_subscription = AsyncMock()
+    automatic = await acquisition.acquire_subscription_resource(
+        movie.row.resource, registry=movie.registry, is_current=lambda: True,
+    )
+    assert automatic == delivered
+    movie.load.assert_not_awaited()
+    other = movie.row.resource.model_copy(update={"episodes": (1,)})
+    different = await acquisition.acquire_subscription_resource(other, registry=movie.registry, is_current=lambda: True)
+    assert different and different != delivered
+
+
+@pytest.mark.asyncio
+async def test_subscription_requires_permission_and_stops_before_revoked_delivery(movie) -> None:
+    """
+    未授权、未明确启用和暂停的订阅均不发起交付，获取期间撤销授权不能提交播放绑定。
+    """
+    candidate = movie.row.resource.model_copy(update={"can_download": True})
+
+    async def submit():
+        """
+        订阅链的同步权限检查只能在线程中调用。
+        """
+        return await acquisition.acquire_subscription_resource(
+            candidate, registry=movie.registry, is_current=authorized,
+        )
+
+    current = True
+    main = threading.get_ident()
+
+    def authorized():
+        """
+        模拟读取账号和订阅最新状态。
+        """
+        assert threading.get_ident() != main
+        return current
+
+    assert not await submit()
+    movie.capabilities.sources[0].search_subscription = AsyncMock()
+    with scoped_download_owner(None):
+        assert not await submit()
+    current = False
+    assert not await submit()
+    movie.provider.acquire.assert_not_awaited()
+    current = True
+
+    async def revoke(_request):
+        """
+        模拟获取期间暂停。
+        """
+        nonlocal current
+        current = False
+        return _COMPLETE
+
+    movie.provider.acquire.side_effect = revoke
+    assert not await submit()
+    movie.provider.finalize.assert_awaited_once_with(movie.provider.acquire.await_args.args[0], committed=False)
+    movie.load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_subscription_reload_during_owner_check_discards_candidate(movie) -> None:
+    """
+    查询账号时发生重载，即使账号权限仍有效也不能再调用旧来源。
+    """
+    movie.capabilities.sources[0].search_subscription = AsyncMock()
+    candidate = movie.row.resource.model_copy(update={"can_download": True})
+
+    def reload_during_check():
+        """
+        模拟账号核实期间插件重载，注册批次发生变化。
+        """
+        movie.registry.replace("Demo", movie.capabilities)
+        return True
+
+    assert not await acquisition.acquire_subscription_resource(
+        candidate, registry=movie.registry, is_current=reload_during_check,
+    )
+    movie.provider.acquire.assert_not_awaited()
+    movie.provider.finalize.assert_not_awaited()

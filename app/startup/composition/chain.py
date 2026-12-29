@@ -115,6 +115,18 @@ class _LazyMusicArtistAliasRepository:
         return getattr(self._get_repository(), name)
 
 
+def execute_resource_transfer_command(**kwargs: Any) -> tuple[bool, str | dict[str, Any]]:
+    """
+    资源获取链通过此命令调用原生整理，避免订阅、下载和整理门面循环依赖。
+
+    :param kwargs: 宿主确认的单文件、媒体与本地整理选项
+    :return: 同步整理或预览结果，供资源交付方校验
+    """
+    from app.chain.transfer.facade import TransferChain
+
+    return TransferChain().do_transfer(**kwargs)
+
+
 def execute_legacy_transfer_command(**kwargs: Any) -> Any:
     """
     将旧 Chain 整理接口延迟转发到 TransferChain 的唯一持久化命令。
@@ -173,6 +185,7 @@ def build_chain_runtime_context(
         user_repository=build_transactional_user_repository(),
         classification_service=classification_service,
         legacy_transfer_command=execute_legacy_transfer_command,
+        resource_transfer_command=execute_resource_transfer_command,
         configuration=configuration(),
         configuration_provider=configuration,
         durable_event_writer=TransactionalChainDurableEventWriter(SessionFactory),

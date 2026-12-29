@@ -96,6 +96,9 @@ def _finish_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscripti
         # 媒体库查询失败时缺集未知，不结算完成状态，下一轮重新对账。
         logger.warning(f"订阅《{subscribe.name}》媒体库查询失败，本轮不结算完成状态：{err}")
         return
+    if target.media.type == MediaType.TV and not exists and not missing:
+        # 元数据缺失也可能得到空映射，不得拿未知状态完成订阅。
+        return
     owner.finish_subscribe_or_not(subscribe=current, meta=target.meta, mediainfo=target.media,
                                   downloads=[], lefts=missing, force=exists)
 
@@ -371,7 +374,11 @@ def _process_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscript
                                           downloads=downloads, lefts=lefts)
         return settled
 
+    # 启动和订阅队列初始化不需要加载资源交付链。
+    from app.chain.subscribe.resources import supplement_resources
+
     scan.run(submit)
+    supplement_resources(owner, target, scan, download_chain)
     if not runtime_stop_state.is_system_stopped and not (execution_context and execution_context.should_stop()):
         _finish_paged_subscription(owner, subscribe, target)
     if execution_context:

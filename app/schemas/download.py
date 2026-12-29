@@ -7,6 +7,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 from pydantic import ConfigDict as _ConfigDict
+from pydantic import PositiveInt as _PositiveInt
 from pydantic import model_validator as _model_validator
 
 from app.schemas.types import MediaSource as _MediaSource
@@ -210,7 +211,7 @@ class DownloadDirectory(BaseModel):
 
 class ResourceDownloadRequest(BaseModel):
     """
-    选择本人最近一次电影详情搜索中的一个版本。只允许回传身份，不接受路径或展示数据。
+    选择本人最近一次详情搜索中的一部电影或电视剧单集。只允许回传身份，不接受路径或展示数据。
     """
 
     model_config = _ConfigDict(strict=True, extra="forbid", frozen=True)
@@ -218,9 +219,28 @@ class ResourceDownloadRequest(BaseModel):
     type_id: str = Field(min_length=1, max_length=128, description="搜索结果中的资源类型")
     source_id: str = Field(min_length=1, max_length=128, description="发布候选的搜索源")
     resource_id: str = Field(min_length=1, max_length=256, description="来源内的稳定资源编号")
-    media_source: Literal["themoviedb"] = Field(description="电影主身份的元数据来源")
-    media_type: Literal["电影"] = Field(description="仅支持单部电影")
-    media_id: str = Field(pattern=r"^[1-9][0-9]{0,8}$", description="TMDb 电影编号")
+    media_source: Literal["themoviedb"] = Field(description="媒体主身份的元数据来源")
+    media_type: Literal["电影", "电视剧"] = Field(description="电影或电视剧")
+    media_id: str = Field(pattern=r"^[1-9][0-9]{0,8}$", description="TMDb 电影或电视剧编号")
+    season: Optional[int] = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None, description="电视剧季号，0 表示特别篇",
+    )
+    episodes: tuple[_PositiveInt, ...] = Field(
+        default=(), strict=False, max_length=1, exclude_if=lambda value: not value,
+        description="电视剧仅允许指定一个正整数集号，电影省略此字段",
+    )
+
+    @_model_validator(mode="after")
+    def _check_episode(self) -> "ResourceDownloadRequest":
+        """
+        电影保留原有六项身份，电视剧只允许逐集提交。
+        """
+        if self.media_type == "电影":
+            if self.model_fields_set & {"season", "episodes"}:
+                raise ValueError("电影不能指定季集")
+        elif self.season is None or len(self.episodes) != 1:
+            raise ValueError("电视剧须指定季号和一个集号")
+        return self
 
 
 class DownloadAddedData(BaseModel):

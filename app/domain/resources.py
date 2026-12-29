@@ -122,7 +122,7 @@ class Resource(_MediaSelection):
     )
     can_download: bool = Field(
         default=False, exclude_if=lambda value: not value,
-        description="检索时宿主可为该候选提供电影资源下载入口，仅作展示，不代表用户有权下载",
+        description="检索时宿主可为该候选提供电影或单集下载入口，仅作展示，不代表用户有权下载",
     )
 
 
@@ -212,6 +212,9 @@ class AcquisitionResult(_Contract):
 class ResourceSource(Protocol):
     """
     搜索源异步检索资源，仅提供候选，不写入媒体库。
+
+    可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
+    未实现时不参与订阅，手动检索不会因此触发自动获取。
     """
 
     @property
@@ -281,12 +284,15 @@ class StagedAcquisitionProvider(AcquisitionProvider, Protocol):
         """
         ...
 
-    async def finalize(self, request: AcquisitionRequest, *, committed: bool) -> None:
+    async def finalize(
+        self, request: AcquisitionRequest, *, committed: bool, destination: Optional[str] = None,
+    ) -> None:
         """
         结束一次交付。失败时只释放本次未提交状态，不得撤销既有播放凭据。
 
         :param request: 同一次获取请求，重复提交时请求标识不变
         :param committed: 宿主已核实文件及历史，可提交播放绑定
+        :param destination: 仅确认单集时传入已核实的绝对目标路径，用于绑定播放来源
         :raises Exception: 持久化失败时通知宿主，本次不能报告成功
         """
         ...

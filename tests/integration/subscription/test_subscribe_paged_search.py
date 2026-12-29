@@ -2,9 +2,10 @@
 逐页提交复用完整缺集和原下载选集规则，不把批次完成当作订阅完成。
 """
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -13,8 +14,11 @@ import app.chain.download.existence as download_existence
 import app.chain.download.selection as download_selection
 import app.chain.subscribe.policy as subscribe_policy
 import app.chain.subscribe.refresh as subscribe_refresh
+import app.chain.subscribe.resources as subscribe_resources
 import app.chain.subscribe.search as subscribe_search
 from app.application.download.failures import DownloadFailureSnapshot
+from app.application.download.pending import DownloadPendingSnapshot
+from app.application.history import get_download_owner
 from app.application.site.observation import report_site_search_outcome, report_site_search_page
 from app.application.subscription.contract import SubscriptionSnapshot, build_subscribe_meta
 from app.application.subscription.priority import (
@@ -34,6 +38,8 @@ from app.chain.subscribe.search import (
 )
 from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.domain.metainfo import MetaInfo
+from app.domain.resources import Resource
+from app.runtime.loop import main_loop_registry
 from app.schemas.mediaserver import ExistMediaInfo, NotExistMediaInfo
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 
@@ -1022,3 +1028,212 @@ def test_scan_end_still_finishes_when_current_media_is_complete(subscription, me
     target = SubscriptionSearchTarget(current, build_subscribe_meta(current), scope.media, {}, "tmdb:1")
     _finish_paged_subscription(scope.chain, current, target)
     scope.finished.assert_called_once()
+
+
+@pytest.fixture
+def resource_search(subscription, monkeypatch):
+    """
+    保留主循环跨线程派发、分页收尾和订阅缺集对账，隔离账号、站点和扩展来源边界。
+    """
+    scope = subscription
+    scope.current["value"] = replace(
+        scope.initial, username="admin", owner_identity="account", total_episode=2, lack_episode=2,
+    )
+    scope.user = SimpleNamespace(is_active=True, is_superuser=True, notification_identity="account", account_type="local")
+    scope.chain.user_repository = SimpleNamespace(get_auth_by_name=lambda **_params: SimpleNamespace(user=scope.user))
+    scope.download.list_pending_downloads = Mock(return_value=[])
+    scope.chain.reconcile_pending_downloads = Mock(return_value=SimpleNamespace(confirmed=[], still_pending=[]))
+    scope.search = SearchChain()
+    monkeypatch.setattr(scope.search, "_sync_indexers", lambda _sites, *, media_type: [])
+    monkeypatch.setattr(scope.search, "search_plugin_torrents", lambda **_params: [])
+    registry = SimpleNamespace(has_sources=lambda: True)
+    monkeypatch.setattr(scope.search, "pluginmanager", SimpleNamespace(resource_registry=registry))
+    monkeypatch.setattr(subscribe_search, "DownloadChain", lambda: scope.download)
+    scope.lookup = AsyncMock(return_value=[])
+    scope.delivery = AsyncMock(return_value=None)
+    monkeypatch.setattr(subscribe_resources, "search_subscription_resources", scope.lookup)
+    monkeypatch.setattr(subscribe_resources, "acquire_subscription_resource", scope.delivery)
+    return scope
+
+
+async def _run_resource_search(scope):
+    """
+    在原同步订阅流程执行一轮，并恢复当前测试前的主循环登记。
+    """
+    owner = main_loop_registry.register(asyncio.get_running_loop())
+    try:
+        item = scope.current["value"]
+        target = SubscriptionSearchTarget(item, build_subscribe_meta(item), scope.media, _missing(scope, item), "tmdb:1")
+        await asyncio.to_thread(
+            _process_paged_subscription, scope.chain, item, scope.search, target, SystemConfigKey.SubscribeFilterRuleGroups,
+            None,
+        )
+    finally:
+        main_loop_registry.release(owner)
+
+
+def _version(episode=None, *, source="online", season=1):
+    """
+    模拟宿主已确认可获取的单集或电影。
+    """
+    return Resource(
+        source_id=source, type_id="test.video", resource_id=f"item-{episode}", title="Example Show",
+        media_source=MediaSource.TMDB.value, media_type=MediaType.TV.value if episode else MediaType.MOVIE.value,
+        media_id="1", season=season if episode else None, episodes=(episode,) if episode else (),
+        can_download=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_subscription_retries_only_unconfirmed_episodes(resource_search):
+    """
+    首轮部分失败，次轮媒体库尚未刷新时只重试失败集。重放已成功的返回值不重复提交或多扣进度。
+    """
+    scope = resource_search
+    scope.lookup.return_value = [_version(1), _version(2), _version(3), _version(1, season=2)]
+    receipts = iter(["resource:first", None, "resource:second"])
+    owners = []
+
+    async def deliver(_candidate, *, registry, is_current):
+        """
+        在工作线程复核提交是否仍获授权，并保留每次调用时的宿主身份。
+        """
+        owners.append((get_download_owner(), await asyncio.to_thread(is_current)))
+        return next(receipts)
+
+    scope.delivery.side_effect = deliver
+    await _run_resource_search(scope)
+    assert scope.lookup.await_args.kwargs["episodes"] == (1, 2)
+    assert scope.current["value"].note == [1]
+    assert scope.current["value"].lack_episode == 1
+    scope.finished.assert_not_called()
+    await _run_resource_search(scope)
+    assert scope.lookup.await_args.kwargs["episodes"] == (2,)
+    assert [call.args[0].episodes for call in scope.delivery.await_args_list] == [(1,), (2,), (2,)]
+    assert owners == [("account", True)] * 3
+    assert get_download_owner() is None
+    assert scope.current["value"].note == [1, 2]
+    assert scope.current["value"].lack_episode == 0
+    scope.finished.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_subscription_respects_library_pending_and_ambiguous_versions(resource_search):
+    """
+    排除已有分集、待确认的种子、起始集以前的版本和存在多个匹配版本的目标。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], start_episode=2, total_episode=5)
+    scope.media.seasons = {1: [1, 2, 3, 4, 5]}
+    scope.download._media_exists_with_server_cache.return_value = ExistMediaInfo(seasons={1: [2]})
+    scope.download.list_pending_downloads.return_value = [
+        DownloadPendingSnapshot(
+            pending_key="pending", target_key=scope.download._build_pending_target_key(scope.media),
+            submitted_at="", expires_at="", season=1, episodes=(3,),
+        ),
+    ]
+    scope.lookup.return_value = [_version(n) for n in range(1, 6)] + [_version(4, source="another")]
+    scope.delivery.return_value = "resource:fifth"
+    await _run_resource_search(scope)
+    assert scope.lookup.await_args.kwargs["episodes"] == (4, 5)
+    scope.delivery.assert_awaited_once()
+    assert scope.delivery.await_args.args[0].episodes == (5,)
+    assert scope.current["value"].note == [5]
+    assert scope.current["value"].lack_episode == 2
+    scope.finished.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_subscription_movie_requires_final_receipt(resource_search, success):
+    """
+    电影只靠完整交付回执推进订阅，找到候选本身不能触发完成。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], type=MediaType.MOVIE.value, season=None)
+    scope.media.type = MediaType.MOVIE
+    scope.media.season = None
+    scope.download._media_exists_with_server_cache.return_value = None
+    scope.lookup.return_value = [_version()]
+    scope.delivery.return_value = "resource:movie" if success else None
+    await _run_resource_search(scope)
+    assert scope.lookup.await_args.kwargs["episodes"] == ()
+    scope.delivery.assert_awaited_once()
+    assert scope.current["value"].note == ([1] if success else None)
+    assert scope.finished.call_count == int(success)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {"state": "S"}, {"state": "P"}, {"sites": [1]}, {"owner_identity": "replaced"},
+    {"include": "1080p"}, {"filter_groups": ["test"]}, {"best_version": 1},
+    {"custom_words": "Example"}, {"downloader": "BT"}, {"episode_group": "other"},
+])
+async def test_subscription_does_not_bypass_policy(resource_search, fields):
+    """
+    暂停、待定、失效归属和无法落实的原有站点条件均不查询在线来源。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], **fields)
+    await _run_resource_search(scope)
+    scope.lookup.assert_not_awaited()
+    scope.delivery.assert_not_awaited()
+    scope.finished.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["pause", "disable", "demote", "filter", "library"])
+async def test_subscription_rechecks_permission_after_search(resource_search, change):
+    """
+    检索期间用户被停用、撤权，订阅被暂停、修改或目标已入库时不再提交。
+    """
+    scope = resource_search
+
+    async def lookup(*_args, **_kwargs):
+        """
+        在候选返回前变更权限、订阅或媒体库状态。
+        """
+        if change == "disable":
+            scope.user.is_active = False
+        elif change == "demote":
+            scope.user.is_superuser = False
+        elif change == "library":
+            scope.download._media_exists_with_server_cache.return_value = ExistMediaInfo(seasons={1: [1]})
+        else:
+            fields = {"state": "S"} if change == "pause" else {"sites": [2]}
+            scope.current["value"] = replace(scope.current["value"], **fields)
+        return [_version(1)]
+
+    scope.lookup.side_effect = lookup
+    await _run_resource_search(scope)
+    scope.lookup.assert_awaited_once()
+    scope.delivery.assert_not_awaited()
+    scope.finished.assert_not_called()
+
+
+def test_subscription_pending_resource_transfer_is_not_delivery(subscription):
+    """
+    复制文件的整理事件早于凭据保存时不记进度，只有延迟到达的已结算事件可同步。
+    """
+    scope = subscription
+    scope.chain.download_history_repository = SimpleNamespace(get_by_hash=Mock(return_value=None))
+    scope.chain._apply_library_progress = Mock()
+    event = SimpleNamespace(event_data={
+        "download_hash": "resource:pending", "mediainfo": scope.media, "meta": MetaInfo("Example Show S01E01"),
+    })
+    scope.chain.sync_library_progress_after_transfer(event)
+    scope.chain._apply_library_progress.assert_not_called()
+    scope.chain.download_history_repository.get_by_hash.return_value = object()
+    scope.chain.sync_library_progress_after_transfer(event)
+    scope.chain._apply_library_progress.assert_called_once()
+
+
+def test_unknown_tv_missing_cannot_finish_subscription(subscription):
+    """
+    未确认整季已入库时，空缺集快照也不能作为完成证据。
+    """
+    scope = subscription
+    target = SubscriptionSearchTarget(scope.initial, build_subscribe_meta(scope.initial), scope.media, {}, "tmdb:1")
+    scope.chain.resolve_subscribe_missing = Mock(return_value=(False, {}))
+    _finish_paged_subscription(scope.chain, scope.initial, target)
+    scope.finished.assert_not_called()

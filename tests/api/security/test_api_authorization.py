@@ -776,7 +776,7 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
 
 def test_resource_download_requires_personal_admin_token_and_identity_only(permission_api, monkeypatch):
     """
-    固定凭据和渠道令牌不能代办，正文只允许六个身份字段，记录归属来自服务端。
+    固定凭据和渠道令牌不能代办，正文只允许电影或单集的身份字段，记录归属来自服务端。
     """
     client, user, _ = permission_api
     user.notification_identity = "account-owner"
@@ -795,7 +795,7 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
         只将授权账号和身份传到获取链，不允许伪造账号标识。
         """
         assert user_id == user.id and get_download_owner() == user.notification_identity
-        assert selection.model_dump() == body
+        assert selection.model_dump(mode="json") == body
         return "resource:demo"
 
     operation = AsyncMock(side_effect=acquire)
@@ -810,6 +810,12 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     for extra in (
         {"title": "fake"}, {"staging_dir": "/tmp"}, {"user_id": 1}, {"registration_id": "fake"},
         {"resource": body}, {"media_type": "电视剧"}, {"media_source": "douban"}, {"media_id": 123},
+        {"season": 0}, {"episodes": []}, {"season": None}, {"media_type": "电视剧", "season": 1},
+        {"media_type": "电视剧", "season": -1, "episodes": [1]},
+        {"media_type": "电视剧", "season": 0, "episodes": [1, 2]},
+        {"media_type": "电视剧", "season": 0, "episodes": [0]},
+        {"media_type": "电视剧", "season": 0, "episodes": ["1"]},
+        {"media_type": "电视剧", "season": 0, "episodes": [True]},
     ):
         assert client.post(path, headers=headers, json={**body, **extra}).status_code == 422
     operation.assert_not_awaited()
@@ -818,3 +824,6 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     assert response.json()["data"] == {"download_id": "resource:demo", "requires_confirmation": False}
     operation.assert_awaited_once()
     assert get_download_owner() is None
+    body.update(media_type="电视剧", season=0, episodes=[2])
+    assert client.post(path, headers=headers, json=body).json()["data"]["download_id"] == "resource:demo"
+    assert operation.await_count == 2 and get_download_owner() is None

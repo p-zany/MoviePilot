@@ -397,25 +397,26 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按原有站点规则处理。
 旧接口 `GET /api/v1/search/last` 与种子推荐共用站点结果缓存，不保存仅含扩展资源的候选。
 
-- `resource.type_id`、`source_id` 和 `resource_id` 共同标识版本。同片不同版本可以共享媒体编号。
+- `resource.type_id`、`source_id` 和 `resource_id` 共同标识版本。同片不同版本可以共享媒体编号。剧集还要比较 `season`、`episodes`，其中季号 0 表示特别篇。
 - `title`、`duration_seconds`、`resolution` 和 `attributes` 用于展示。详情查询的候选还带有媒体身份。
-- 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示可用的电影资源下载操作。
+- 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示电影或单集的入库操作。
   字段缺省或为 `false` 时只展示候选。该提示反映检索时的能力，不能代替提交时的权限和来源核验。
 - 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
   不可送入种子下载接口。检索返回的对象不授予下载权限。
 
-### 电影资源下载
+### 电影与单集资源下载
 
-`POST /api/v1/download/resource` 仅供使用网页登录令牌的当前管理员调用。固定 API 凭据、渠道授权和 Agent 操作不开放此能力。使用本人最近一次电影详情搜索返回的 `resource`，只提交以下六个字符串字段。
+`POST /api/v1/download/resource` 仅供使用网页登录令牌的当前管理员调用。固定 API 凭据、渠道授权和 Agent 操作不开放此能力。使用本人最近一次媒体详情搜索返回的 `resource`。电影只提交前两行的六个字符串字段，电视剧还需提交第三行的季集。
 
 | 字段 | 取值 |
 | --- | --- |
 | `type_id`、`source_id`、`resource_id` | 同一条非种子候选的资源类型、来源及版本编号 |
-| `media_source`、`media_type`、`media_id` | `themoviedb`、`电影`、对应的 TMDb 电影编号 |
+| `media_source`、`media_type`、`media_id` | `themoviedb`、`电影` 或 `电视剧`、对应的 TMDb 编号 |
+| `season`、`episodes` | 电视剧的非负整数季号和仅含一个正整数的数组，如 `0` 与 `[2]` 表示特别篇第 2 集 |
 
 不要提交路径、链接、下载器、资源属性、注册批次或自选的请求号。宿主从当前账号的快照复核身份和来源。搜索被替换、来源停用或重载后须重新搜索。旧的种子下载入口和权限不变。
 
-首次仅支持单个 STRM 的同步交付。成功时 `data.download_id` 为 `resource:` 前缀的历史关联键，不能用于控制 BT 下载器。重复提交同一版本会复核原文件与记录。业务失败时 `success=false`，若文件已复制应先核对整理历史，不能直接删除或覆盖现有文件。详见 [RFC 0001](rfcs/0001-resource-providers.md#单部电影的同步交付)。
+每次请求只同步交付一部电影或一个单集，电视剧按 TMDb 原始季集编号逐集提交。成功时 `data.download_id` 为 `resource:` 前缀的历史关联键，不能用于控制 BT 下载器。重复提交同一版本会复核原文件与记录。业务失败时 `success=false`，若文件已复制应先核对整理历史，不能直接删除或覆盖现有文件。详见 [RFC 0001](rfcs/0001-resource-providers.md#电影与单集的同步交付)。
 
 删除整理记录时，宿主不会回头清理已释放的临时源。仅删除记录会保留媒体文件。明确删除库内目标并成功后，对应资源编号和文件路径的下载索引才会标为已删除。此操作不会向 BT 下载器发起任务查询或清种。
 

@@ -1,5 +1,5 @@
 """
-将获取方交付的单部电影 STRM 交给本地整理链，并核实落盘文件和历史归属。
+将获取方交付的电影或电视剧单集 STRM 交给本地整理链，并核实落盘文件和历史归属。
 """
 
 import os
@@ -7,11 +7,13 @@ import re
 import stat
 import time
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from app.application.chain.context import ChainRuntimeContext, get_chain_runtime_context
 from app.application.history import (
     DownloadFileWrite,
     DownloadHistoryRepository,
@@ -21,9 +23,11 @@ from app.application.history import (
     get_download_owner,
 )
 from app.chain.media import MediaChain
-from app.chain.transfer.facade import TransferChain
+from app.chain.search.resources import resource_selection
+from app.chain.tmdb import TmdbChain
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
+from app.domain.metainfo import MetaInfoPath
 from app.domain.resources import AcquisitionRequest, AcquisitionResult, AcquisitionStatus, Resource
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
@@ -92,32 +96,73 @@ def _check_target(library: Path, target: Path) -> None:
         or ".." in target.parts or target.resolve() != target
     ):
         raise ValueError("整理目标越出媒体库或路径无效")
-    if target.parent.exists():
-        for entry in target.parent.iterdir():
+    _check_directory(target.parent)
+
+
+def _check_directory(folder: Path) -> None:
+    """
+    保护整理和刮削可能写入的目录，包括上一级的剧集资料。
+    """
+    if folder.exists():
+        for entry in folder.iterdir():
             info = entry.lstat()
             if stat.S_ISLNK(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
                 raise ValueError("整理目标目录包含不安全的链接")
 
 
-def _movie(resource: Resource) -> MediaInfo:
+def _recognize(resource: Resource) -> MediaInfo:
     """
-    只认宿主按电影编号重新识别的完整资料，禁止借用搜索结果中的展示标题指定文件名。
+    按 TMDb 身份重新识别，电视剧还需核实原始季集编排，禁止用候选标题指定文件名。
     """
-    if (
-        resource.media_type != MediaType.MOVIE.value or resource.media_source != MediaSource.TMDB.value
-        or not re.fullmatch(r"[1-9][0-9]{0,8}", resource.media_id or "")
-        or resource.season is not None or resource.episodes
-    ):
-        raise ValueError("本次交付只支持 TMDb 单部电影")
-    movie = MediaChain().recognize_media(
-        mtype=MediaType.MOVIE, media_source=MediaSource.TMDB, media_id=resource.media_id,
+    selection = resource_selection(resource)
+    if not selection:
+        raise ValueError("本次交付只支持 TMDb 电影或单集")
+    mtype = MediaType(selection.media_type)
+    media = MediaChain().recognize_media(
+        mtype=mtype, media_source=MediaSource.TMDB, media_id=selection.media_id,
     )
     if (
-        not movie or not movie.title or movie.type != MediaType.MOVIE
-        or movie.media_source != MediaSource.TMDB or movie.media_id != resource.media_id
+        not media or not media.title or media.type != mtype or media.episode_group
+        or media.media_source != MediaSource.TMDB or media.media_id != selection.media_id
     ):
-        raise ValueError("无法核实电影身份")
-    return movie
+        raise ValueError("无法核实媒体身份")
+    if selection.season is not None:
+        episodes = TmdbChain().tmdb_episodes(tmdbid=int(selection.media_id), season=selection.season)
+        if (any(item.season_number != selection.season for item in episodes)
+                or sum(item.episode_number == selection.episodes[0] for item in episodes) != 1):
+            raise ValueError("无法核实季集身份")
+        media = copy(media)
+        media.season = selection.season
+    return media
+
+
+def _check_episode_target(
+    library: Path, target: Path, item: dict[str, Any], season: int, episode: int, extensions: tuple[str, ...],
+) -> None:
+    """
+    刮削会重新识别目标，预览、命名和分集必须一致。保护剧目录及同集的其他版本或多集文件。
+    """
+    parsed = MetaInfoPath(target)
+    if (
+        item.get("season") != season or item.get("episode") != episode or item.get("episode_end") is not None
+        or parsed.begin_season != season or parsed.episode_list != [episode]
+    ):
+        raise ValueError("整理目标未保留本次季集身份")
+    series = target.parent.parent
+    if series == library or not series.is_relative_to(library):
+        raise ValueError("整理目标缺少剧目录或季目录")
+    _check_directory(series)
+    if not target.parent.exists():
+        return
+    for sibling in target.parent.iterdir():
+        if sibling.suffix.lower() not in extensions and sibling.suffix.lower() != ".strm":
+            continue
+        other = MetaInfoPath(sibling)
+        # 个别命名的 E01-E03 只会识别出首集，覆盖检查额外保留明确的集号范围。
+        ranges = re.findall(r"(?i)E([0-9]{1,4})-E([0-9]{1,4})(?![0-9])", sibling.stem)
+        covered = episode in other.episode_list or any(int(start) <= episode <= int(end) for start, end in ranges)
+        if sibling.stem == target.stem or (other.begin_season == season and covered):
+            raise ValueError("已有该集视频，保留原文件")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +172,9 @@ class _Delivery:
 
     :param source: 已确认在本次私有目录顶层的暂存文件
     :param library: 获取方配置的本地媒体库
-    :param movie: 宿主核实的电影资料
+    :param media: 宿主核实的媒体资料
+    :param season: 经确认的电视剧季号，0 为特别篇
+    :param episode: 电视剧的单集编号，电影为空
     :param download_hash: 独立于种子哈希的资源交付键
     :param owner: 服务器认证的发起账号身份
     :param content: 首次检查的原始字节，可能包含播放凭据，不得输出
@@ -136,11 +183,34 @@ class _Delivery:
 
     source: Path
     library: Path
-    movie: MediaInfo
+    media: MediaInfo
+    season: Optional[int]
+    episode: Optional[int]
     download_hash: str
     owner: str
     content: bytes = field(repr=False)
     is_current: Callable[[], bool] = field(repr=False)
+
+    @property
+    def media_type(self) -> MediaType:
+        """
+        已通过身份校验的单集必有季号，电影没有季号。
+        """
+        return MediaType.TV if self.season is not None else MediaType.MOVIE
+
+    @property
+    def seasons(self) -> Optional[str]:
+        """
+        下载与整理历史使用相同的季号文本，特别篇为 S00。
+        """
+        return f"S{self.season:02d}" if self.season is not None else None
+
+    @property
+    def episodes(self) -> Optional[str]:
+        """
+        历史中只登记本次实际交付的一集。
+        """
+        return f"E{self.episode:02d}" if self.episode is not None else None
 
     def verify(self, target: Optional[Path] = None) -> None:
         """
@@ -153,9 +223,9 @@ class _Delivery:
             if _read_strm(target) != self.content:
                 raise ValueError("目标文件与交付内容不一致")
 
-    def transfer(self, chain: TransferChain, *, preview: bool) -> str | dict[str, Any]:
+    def transfer(self, chain: ChainRuntimeContext, *, preview: bool) -> str | dict[str, Any]:
         """
-        预览与复制共用同一电影资料及目录配置。整理时不传任务哈希，避免触发下载器完成回写。
+        预览与复制共用同一媒体资料、季集和目录配置。资源键使整理事件和历史能在凭据确认前识别此次交付。
         """
         self.verify()
         info = self.source.stat()
@@ -170,35 +240,40 @@ class _Delivery:
             overwrite_mode="never", renaming=True, scraping=True, notify=False,
         )
         meta = MetaBase(title=self.source.name, isfile=True)
-        meta.type, meta.name, meta.year = MediaType.MOVIE, self.movie.title or "", self.movie.year
-        ok, result = chain.do_transfer(
-            fileitem=item, mediainfo=self.movie, meta=meta, mtype=MediaType.MOVIE,
-            media_source=MediaSource.TMDB, media_id=self.movie.media_id,
+        meta.type, meta.name, meta.year = self.media_type, self.media.title or "", self.media.year
+        if self.episode is not None:
+            meta.begin_season, meta.begin_episode = self.season, self.episode
+        if chain.resource_transfer_command is None:
+            raise ValueError("缺少宿主整理命令")
+        ok, result = chain.resource_transfer_command(
+            fileitem=item, mediainfo=self.media, meta=meta, mtype=self.media_type, season=meta.begin_season,
+            media_source=MediaSource.TMDB, media_id=self.media.media_id,
             target_directory=directory, target_storage="local", target_path=self.library,
             transfer_type="copy", scrape=True, library_type_folder=False, library_category_folder=False,
             min_filesize=0, manual=True, background=False, force=False, preview=preview,
-            continue_callback=self.is_current,
+            download_hash=self.download_hash, continue_callback=self.is_current,
         )
         if not ok:
-            raise ValueError("电影整理未完成")
+            raise ValueError("资源整理未完成")
         return result
 
     def check_history(self, history: Optional[TransferHistorySnapshot], target: Path) -> TransferHistorySnapshot:
         """
-        核对实际整理历史，拒绝失败、外部登记和属于其他电影或下载器的记录。
+        核对实际整理历史，拒绝失败、外部登记和属于其他媒体、季集或下载器的记录。
         """
         if (
             not history or not history.status or history.origin == "external"
-            or history.type != MediaType.MOVIE.value or history.media_source != MediaSource.TMDB
-            or history.media_id != self.movie.media_id or history.dest != target.as_posix()
+            or history.type != self.media_type.value or history.media_source != MediaSource.TMDB
+            or (history.seasons or None) != self.seasons or (history.episodes or None) != self.episodes
+            or history.media_id != self.media.media_id or history.dest != target.as_posix()
             or history.dest_storage != "local" or history.src_storage != "local" or history.downloader
         ):
             raise ValueError("整理记录与实际交付不符")
         return history
 
-    def copy(self, chain: TransferChain, histories: TransferHistoryRepository) -> Path:
+    def copy(self, chain: ChainRuntimeContext, histories: TransferHistoryRepository) -> Path:
         """
-        仅复制预览中的唯一文件，落盘核实后再关联资源键，供后续结算重试定位。
+        仅复制预览中的唯一文件，核实整理历史已关联本次资源键。
         """
         preview = self.transfer(chain, preview=True)
         items = preview.get("items") if isinstance(preview, dict) else None
@@ -211,26 +286,30 @@ class _Delivery:
         _check_target(self.library, target)
         if target.exists():
             raise ValueError("已有文件不能作为本次交付")
+        if self.episode is not None and self.season is not None:
+            config = chain.configuration_provider() if chain.configuration_provider else chain.configuration
+            _check_episode_target(self.library, target, item, self.season, self.episode, config.video_extensions)
         self.transfer(chain, preview=False)
         self.verify(target)
         result = histories.get_success_by_src(self.source.as_posix(), "local")
         record = self.check_history(result, target)
-        if record.src != self.source.as_posix() or record.download_hash:
+        if record.src != self.source.as_posix() or record.download_hash != self.download_hash:
             raise ValueError("整理记录不属于本次复制")
-        histories.update_download_hash(record.id, self.download_hash)
         return target
 
-    def deliver(self, chain: TransferChain) -> tuple[Path, bool]:
+    def deliver(self, chain: ChainRuntimeContext) -> tuple[Path, bool]:
         """
         同一请求已有整理记录时，只能复核原目标。凭据或下载历史提交失败允许补做结算。
         """
         transfers: TransferHistoryRepository = chain.transfer_history_repository
         downloads: DownloadHistoryRepository = chain.download_history_repository
         prior = downloads.get_by_hash(self.download_hash)
-        records = transfers.list_by_hash(self.download_hash)
-        if prior and (prior.owner_identity != self.owner or prior.downloader or prior.media_id != self.movie.media_id
-                      or prior.media_source != MediaSource.TMDB or prior.type != MediaType.MOVIE.value):
-            raise ValueError("下载历史归属或电影不一致")
+        # 整理失败也可能留下记录，重试只能复用已成功复制的文件。
+        records = [row for row in transfers.list_by_hash(self.download_hash) if row.status]
+        if prior and (prior.owner_identity != self.owner or prior.downloader or prior.media_id != self.media.media_id
+                      or prior.media_source != MediaSource.TMDB or prior.type != self.media_type.value
+                      or prior.seasons != self.seasons or prior.episodes != self.episodes):
+            raise ValueError("下载历史归属、媒体或季集不一致")
         if not prior and downloads.get_files_by_hash(self.download_hash):
             raise ValueError("已有文件索引缺少对应下载历史")
         if records:
@@ -257,9 +336,10 @@ class _Delivery:
         """
         resource = request.resource
         history = DownloadHistoryWrite(
-            path=target.as_posix(), type=MediaType.MOVIE.value, title=self.movie.title or "",
-            year=self.movie.year, media_source=MediaSource.TMDB, media_id=self.movie.media_id,
-            image=self.movie.get_backdrop_image(), poster=self.movie.get_poster_image(),
+            path=target.as_posix(), type=self.media_type.value, title=self.media.title or "",
+            seasons=self.seasons, episodes=self.episodes,
+            year=self.media.year, media_source=MediaSource.TMDB, media_id=self.media.media_id,
+            image=self.media.get_backdrop_image(), poster=self.media.get_poster_image(),
             download_hash=self.download_hash, owner_identity=self.owner, task_reference=request.request_id,
             date=time.strftime("%Y-%m-%d %H:%M:%S"),
             note={"resource": {"type_id": resource.type_id, "source_id": resource.source_id,
@@ -278,10 +358,10 @@ def deliver_resource(
     *,
     library_root: str,
     is_current: Callable[[], bool],
-    commit: Callable[[], None],
+    commit: Callable[[Path], None],
 ) -> bool:
     """
-    同步交付一部电影。先验证文件和整理历史，再提交播放凭据，最后原子记录下载与文件索引。
+    同步交付一部电影或电视剧单集。先验证文件和整理历史，再提交播放凭据，最后原子记录下载与文件索引。
 
     :param request: 本次经授权的获取请求
     :param result: 已按回执契约重新校验的获取结果
@@ -305,12 +385,14 @@ def deliver_resource(
     source = folder / name
     data = _staged(source)
     delivery = _Delivery(
-        source=source, library=library, movie=_movie(request.resource), download_hash=f"resource:{request.request_id}",
+        source=source, library=library, media=_recognize(request.resource), season=request.resource.season,
+        episode=request.resource.episodes[0] if request.resource.episodes else None,
+        download_hash=f"resource:{request.request_id}",
         owner=owner, content=data, is_current=is_current,
     )
-    chain = TransferChain()
+    chain = get_chain_runtime_context()
     target, existing = delivery.deliver(chain)
-    commit()
+    commit(target)
     delivery.verify(target)
     if not existing:
         delivery.save(chain.download_history_repository, request, target)

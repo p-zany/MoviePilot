@@ -84,6 +84,7 @@ class ChainRuntimeContext:
     :param subscription_activity: 订阅活动记录服务；None 表示未装配
     :param classification_service: 完整媒体结果分类执行服务；None 表示未装配
     :param subscription_search_repository: 持久订阅搜索任务仓储；None 表示未装配
+    :param resource_transfer_command: 预览或执行已授权的本地资源整理，未装配时拒绝交付
     :param legacy_transfer_command: 兼容旧整理调用的命令；None 表示未提供
     :param durable_event_writer: 业务记录与事件投递意图原子写入端口；None 表示未装配
     :param configuration: 未提供动态读取器时使用的配置快照，默认媒体扩展名为空
@@ -126,6 +127,7 @@ class ChainRuntimeContext:
     classification_service: Optional[ClassificationExecutionPort] = None
     subscription_search_repository: Optional[SubscriptionSearchRepository] = None
     legacy_transfer_command: Optional[LegacyTransferCommand] = None
+    resource_transfer_command: Optional[Callable[..., tuple[bool, str | dict[str, Any]]]] = None
     durable_event_writer: Optional[ChainDurableEventWriter] = None
     configuration: ChainRuntimeConfig = field(
         default_factory=lambda: ChainRuntimeConfig(media_extensions=())

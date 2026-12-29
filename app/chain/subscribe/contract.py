@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from typing import Optional, Union
 
     from app.application.history.contracts import TransferHistoryRepository
+    from app.application.security.user import ChainUserRepository
     from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
     from app.domain.meta.metabase import MetaBase
     from app.schemas.message import Message
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
         _match_lock: Any
         _search_queue_lock: Any
         _subscription_execution_admission: Any
+        user_repository: ChainUserRepository
         transfer_history_repository: TransferHistoryRepository
         download_history_repository: Any
         eventmanager: Any

@@ -41,6 +41,11 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
         media_source, media_id = resolve_media_identity(media=mediainfo)
         if not media_source or not media_id:
             return
+        # 在线资源的整理事件可能早于播放凭据确认。只有最终交付已入账，才可接受延迟到达的事件。
+        download_hash = event_data.get("download_hash")
+        if isinstance(download_hash, str) and download_hash.startswith("resource:"):
+            if not self.download_history_repository.get_by_hash(download_hash):
+                return
         if mediainfo.type == MediaType.MOVIE:
             try:
                 self._apply_movie_library_progress(

@@ -12,7 +12,12 @@ owns declaration validation, registration and removal. The search chain in
 `app/chain/search/resources.py` projects built-in BT candidates and dispatches
 requests to active sources. The download chain owns staged resource dispatch in
 `app/chain/download/acquisition.py` and verifies files, transfers and history in
-`app/chain/download/delivery.py`. Keep plugin objects out of public contexts and caches.
+`app/chain/download/delivery.py`. Manual and subscription requests share these checks.
+The subscription chain in `app/chain/subscribe/resources.py` selects eligible missing
+episodes and movies after the site scan and records verified deliveries only.
+The startup composition root injects the transfer command through `ChainRuntimeContext`
+so that the transfer chain can still consult subscriptions without an import cycle.
+Keep plugin objects out of public contexts and caches.
 See [RFC 0001](../rfcs/0001-resource-providers.md).
 
 ```text

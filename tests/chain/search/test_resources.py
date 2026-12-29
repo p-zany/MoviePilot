@@ -136,9 +136,9 @@ async def test_download_hint_tracks_current_provider_without_acquiring() -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", ["title", "douban", "series", "invalid_id"])
-async def test_download_hint_requires_tmdb_movie_details(query: str) -> None:
+async def test_download_hint_requires_explicit_tmdb_details(query: str) -> None:
     """
-    关键词、其它资料来源和剧集都只显示结果，不能靠候选自报的电影身份获得下载入口。
+    关键词、其它资料来源和缺少季集的剧集都只显示结果，不能靠候选自报的电影身份获得下载入口。
     """
     media = _movie()
     if query == "douban":
@@ -388,3 +388,57 @@ async def test_late_result_and_invalid_source_return_are_ignored(monkeypatch: py
         assert not await resources.search_resources(_movie(), registry=_registry(first, invalid))
     first.search.assert_awaited_once()
     invalid.search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_episode_details_preserve_scope_and_separate_manual_and_subscription_queries() -> None:
+    """
+    相同版本号的不同季集分别保留。手动搜索可展示多集包，订阅只能使用专门返回的单集。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    items = [
+        _video().model_copy(update={"media_type": "电视剧", "season": season, "episodes": episodes})
+        for season, episodes in ((0, (1,)), (0, (2,)), (1, (2,)), (0, (2, 3)))
+    ]
+    source = _source("first", *items)
+    other = _source("manual")
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source, other), providers=(_provider(),)))
+    manual = await resources.search_resources(media, registry=registry)
+    assert [item.can_download for item in manual] == [True, True, True, False]
+    assert [item.episodes for item in manual] == [item.episodes for item in items]
+    source.search_subscription = AsyncMock(return_value=items)
+    result, = await resources.search_subscription_resources(media, season=0, episodes=(2, 3), registry=registry)
+    assert result == manual[1]
+    request = source.search_subscription.await_args.args[0]
+    assert request.season == 0 and request.episodes == (2, 3)
+    source.search.assert_awaited_once()
+    other.search.assert_awaited_once()
+    for season, episodes in ((None, (2,)), (0, ()), (0, (2, 2))):
+        assert not await resources.search_subscription_resources(
+            media, season=season, episodes=episodes, registry=registry,
+        )
+    media.episode_group = "other"
+    assert not await resources.search_resources(media, registry=registry, season=0)
+    assert not await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry)
+    source.search_subscription.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_subscription_only_uses_opted_in_source_and_known_provider() -> None:
+    """
+    普通搜索来源不参与自动下载。失去获取方后，即使搜索来源报告可下载也不会提交。
+    """
+    source = _source("first", _video())
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    assert not await resources.search_subscription_resources(_movie(), registry=registry, season=None, episodes=())
+    source.search.assert_not_awaited()
+    source.search_subscription = AsyncMock(return_value=[_video().model_copy(update={"can_download": True})])
+    item, = await resources.search_subscription_resources(_movie(), registry=registry, season=None, episodes=())
+    assert item.can_download and item.registration_id
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,)))
+    assert not await resources.search_subscription_resources(_movie(), registry=registry, season=None, episodes=())
+    assert not await resources.search_subscription_resources(_movie(), registry=registry, season=1, episodes=(1,))
+    assert source.search_subscription.await_count == 2

@@ -464,7 +464,7 @@ def download(
 
 @router.post(
     "/resource",
-    summary="获取搜索结果中的电影资源",
+    summary="获取搜索结果中的电影或单集资源",
     response_model=_SchemaResponse[_SchemaDownloadAddedData],
 )
 async def download_resource(
@@ -472,9 +472,9 @@ async def download_resource(
     current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
 ) -> Any:
     """
-    仅允许本人登录的网页管理员提交电影候选。
+    仅允许本人登录的网页管理员提交电影或单集候选。
 
-    :param selection: 由资源身份和电影身份组成的选择
+    :param selection: 由资源身份、媒体身份和可选季集组成的选择
     :param current_user: 宿主按当前账号状态核实的管理员
     :return: 核实交付后返回可关联下载历史的编号，失败不返回文件或插件异常
     """

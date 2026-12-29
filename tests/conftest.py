@@ -254,6 +254,7 @@ def configure_plugin_system_services():
     )
     from app.runtime.config import settings
     from app.runtime.settings import configure_runtime_setting_provider
+    from app.startup.composition.chain import execute_resource_transfer_command
     from app.startup.composition.configuration import (
         build_api_runtime_config,
         build_chain_runtime_config,
@@ -560,6 +561,7 @@ def configure_plugin_system_services():
             ),
             download_history_repository=download_history_repository,
             transfer_history_repository=transfer_history_repository,
+            resource_transfer_command=execute_resource_transfer_command,
             transfer_admission_repository=TransactionalTransferAdmissionRepository(SessionFactory),
             transfer_execution_repository=TransactionalTransferExecutionRepository(SessionFactory),
             media_server_repository=TransactionalMediaServerRepository(SessionFactory),
