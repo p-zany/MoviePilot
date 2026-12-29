@@ -17,6 +17,9 @@ from app.schemas.common import JsonData
 from app.schemas.media import build_media_key, resolve_media_identity
 from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaSource, MediaType
 
+# 仅在事务真实插入订阅时返回；并发查重返回原订阅编号时不携带该成功标识。
+SUBSCRIPTION_CREATED = "新增订阅成功"
+
 
 class SubscriptionIdentityConflictError(ValueError):
     """

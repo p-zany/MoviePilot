@@ -20,7 +20,7 @@ from app.chain.search.pagination import SearchPaginationOwner
 from app.chain.search.plan import SearchPlanOwner
 from app.chain.search.provider import SearchProviderOwner
 from app.chain.search.recommend import SearchRecommendOwner
-from app.chain.search.resources import expand_resources
+from app.chain.search.resources import expand_resources, subscription_anchor
 from app.chain.search.result import SearchResultOwner
 from app.chain.search.site import SearchSiteOwner
 from app.chain.search.subtitle import SearchSubtitleOwner
@@ -31,6 +31,7 @@ from app.schemas.mediaserver import NotExistMediaInfo
 from app.schemas.types import EventType, MediaSource, MediaType
 
 if TYPE_CHECKING:
+    from app.domain.resources import SearchRequest, SubscriptionGroup
     from app.schemas.context import Context as SearchContext
     from app.schemas.search import SearchAuthorRequest, SearchLastContextData, SearchPlaylistRequest
 
@@ -80,6 +81,19 @@ class SearchChain(ChainBase):
         在当前用户最近的剧集详情搜索范围内补充指定播放列表的成员。
         """
         return await expand_resources(cast(_SearchOwnerBase, self), user_id, anchor)
+
+    async def resource_subscription_anchor(
+        self, user_id: int, anchor: "SearchAuthorRequest | SearchPlaylistRequest", *, bind: bool,
+    ) -> tuple["SubscriptionGroup", "SearchRequest", str]:
+        """
+        核对本人最近一次整季详情搜索中的下游自动交付授权范围。
+
+        :param user_id: 已核验的登录用户主键
+        :param anchor: 用户选择的频道或播放列表视频
+        :param bind: 是否需要验证来源允许自动订阅
+        :return: 本人搜索中的分组、检索条件及快照版本
+        """
+        return await subscription_anchor(cast(_SearchOwnerBase, self), user_id, anchor, bind=bind)
 
     def configure_subscription_site_budget(
         self,

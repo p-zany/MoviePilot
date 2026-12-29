@@ -263,6 +263,7 @@ async def _acquire(
             "source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None,
             "match_level": None, "author_id": None, "author_name": None, "author_url": None,
             "source_order": None, "playlists": (), "can_expand": False, "season_episode_count": None,
+            "season_episode_numbers": (), "library_episodes": (), "can_subscribe": False,
         },
     )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()
@@ -276,26 +277,65 @@ async def _acquire(
     return None
 
 
-async def acquire_resource(selection: ResourceDownloadRequest, *, user_id: int) -> Optional[str]:
+class ResourceSelectionExpired(ValueError):
+    """
+    已确认的候选或注册批次失效，批量队列应停止，不再提交后续选集。
+    """
+
+
+async def acquire_resource(
+    selection: ResourceDownloadRequest, *, user_id: int, registration_id: Optional[str] = None,
+) -> Optional[str]:
     """
     获取当前管理员本人搜索过的电影或单集。同一作品并发请求直接拒绝，失败后可重新提交。
 
     :param selection: API 严格校验的资源、媒体和季集身份
     :param user_id: 宿主认证的真实账号主键，不接受客户端指定
-    :return: 已落盘且核实历史的下载编号，失败或快照失效时返回空
+    :param registration_id: 批量提交时额外限定用户预览时的来源批次，不能用于替代快照
+    :return: 已落盘且核实历史的下载编号，单项失败时返回空
+    :raises ResourceSelectionExpired: 批量选集引用的候选或注册已失效
     """
     if not get_download_owner() or user_id <= 0:
         return None
+
+    def valid() -> bool:
+        """
+        未开始解析时可能是同一媒体正在交付，仍属于单项失败。
+        """
+        return True
 
     async def resolve() -> tuple[ResourceRegistry, Optional[Resource]]:
         """
         仅从当前管理员的最近搜索快照恢复版本，不能由请求传入候选。
         """
+        nonlocal valid
         search = SearchChain()
+        registry = search.pluginmanager.resource_registry
         candidate = _candidate(selection, await search.async_last_search_context(user_id))
-        return search.pluginmanager.resource_registry, candidate
+        if registration_id is not None:
+            source = next((
+                row for row in registry.source_snapshot()
+                if row.source_id == selection.source_id and row.registration_id == registration_id
+            ), None)
 
-    return await _run(selection, resolve)
+            def registered() -> bool:
+                """
+                交付过程中可能重载来源，失败后须按最初登记的对象再次核对。
+                """
+                return bool(
+                    candidate and candidate.registration_id == registration_id and source
+                    and registry.staged_provider(source, selection.type_id) is not None
+                )
+
+            valid = registered
+            if not valid():
+                return registry, None
+        return registry, candidate
+
+    result = await _run(selection, resolve)
+    if not result and not valid():
+        raise ResourceSelectionExpired
+    return result
 
 
 async def acquire_subscription_resource(

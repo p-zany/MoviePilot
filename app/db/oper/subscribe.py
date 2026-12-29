@@ -22,7 +22,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
 from app.application.subscription.cards import SubscriptionCandidate
-from app.application.subscription.contract import SubscribeDeletionCandidate, SubscriptionIdentityConflictError
+from app.application.subscription.contract import (
+    SUBSCRIPTION_CREATED,
+    SubscribeDeletionCandidate,
+    SubscriptionIdentityConflictError,
+)
 from app.db.base import DbOper
 from app.db.models.subscribe import Subscribe, subscription_identity_key
 from app.db.oper.query import (
@@ -328,7 +332,7 @@ class SubscribeOper(DbOper):
         values = _persistable(payload)
         inserted = self._db.execute(_insert_subscription(self._db, values)).scalar_one_or_none()
         if inserted is not None:
-            return SubscribeStageResult(inserted, "新增订阅成功", True)
+            return SubscribeStageResult(inserted, SUBSCRIPTION_CREATED, True)
         existing = self._db.scalar(select(Subscribe).where(Subscribe.identity_key == values["identity_key"]))
         if existing is None:
             raise RuntimeError("订阅身份仲裁后未找到既有记录")
@@ -357,7 +361,7 @@ class SubscribeOper(DbOper):
         values = _persistable(payload)
         inserted = (await self._db.execute(_insert_subscription(self._db, values))).scalar_one_or_none()
         if inserted is not None:
-            return SubscribeStageResult(inserted, "新增订阅成功", True)
+            return SubscribeStageResult(inserted, SUBSCRIPTION_CREATED, True)
         existing = await self._db.scalar(select(Subscribe).where(Subscribe.identity_key == values["identity_key"]))
         if existing is None:
             raise RuntimeError("订阅身份仲裁后未找到既有记录")
@@ -393,7 +397,7 @@ class SubscribeOper(DbOper):
             return 0, "新增订阅失败"
         if after_commit:
             after_commit(subscribe.id)
-        return subscribe.id, "新增订阅成功"
+        return subscribe.id, SUBSCRIPTION_CREATED
 
     async def async_add(
         self,
@@ -422,7 +426,7 @@ class SubscribeOper(DbOper):
             return 0, "新增订阅失败"
         if after_commit:
             await after_commit(subscribe.id)
-        return subscribe.id, "新增订阅成功"
+        return subscribe.id, SUBSCRIPTION_CREATED
 
     def exists(
         self,

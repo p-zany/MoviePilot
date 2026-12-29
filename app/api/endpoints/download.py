@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from typing import Annotated, Any, List, Optional, Union
 
 import anyio
-from fastapi import Body, Depends, HTTPException
+from fastapi import Body, Depends, HTTPException, Query
 
 from app.api.dependencies.auth import (
     get_current_download_viewer,
@@ -38,7 +38,7 @@ from app.application.site.query import (
     get_configured_site_query_service,
 )
 from app.chain.download import DownloadChain
-from app.chain.download.acquisition import acquire_resource
+from app.chain.download.acquisition import ResourceSelectionExpired, acquire_resource
 from app.chain.download.submission import convert_download_identity_to_tmdb
 from app.chain.media import MediaChain
 from app.domain.authorization import has_web_permission
@@ -469,17 +469,24 @@ def download(
 )
 async def download_resource(
     selection: _SchemaResourceDownloadRequest,
+    registration_id: Annotated[str | None, Query(
+        min_length=1, max_length=128, description="批量选集的原来源注册批次，失效时返回 409 并终止队列",
+    )] = None,
     current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
 ) -> Any:
     """
     仅允许本人登录的网页管理员提交电影或单集候选。
 
     :param selection: 资源与媒体身份、可选季集，以及存在匹配疑点时的人工确认
+    :param registration_id: 可选的批量选集来源限定，不参与原始交付身份
     :param current_user: 宿主按当前账号状态核实的管理员
     :return: 核实交付后返回可关联下载历史的编号，失败不返回文件或插件异常
     """
     with _download_request_scope(current_user, "download.add"):
-        download_id = await acquire_resource(selection, user_id=current_user.id)
+        try:
+            download_id = await acquire_resource(selection, user_id=current_user.id, registration_id=registration_id)
+        except ResourceSelectionExpired as error:
+            raise HTTPException(status_code=409, detail="未完成资源交付，请检查来源和媒体库配置，重新搜索后重试") from error
     if not download_id:
         return _SchemaResponse(success=False, message="未完成资源交付，请检查来源和媒体库配置，重新搜索后重试")
     return _SchemaResponse(success=True, data=_SchemaDownloadAddedData(download_id=download_id))

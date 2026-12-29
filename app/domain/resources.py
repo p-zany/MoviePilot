@@ -156,6 +156,19 @@ class SearchRequest(_MediaSelection):
     runtime_minutes: Optional[PositiveInt] = Field(default=None, description="参考片长，单位为分钟")
 
 
+class SubscriptionGroup(_Contract):
+    """
+    宿主从本人搜索快照提取并存储的订阅分组。绑定插件实例而非会随重载变化的注册批次。
+    """
+
+    plugin_id: _Text = Field(description="已注册的插件实例标识")
+    source_id: _Identifier = Field(description="稳定的检索来源标识")
+    type_id: _Identifier = Field(description="来源下的单集资源类型")
+    kind: Literal["author", "playlist"] = Field(description="用户确认的频道或播放列表")
+    group_id: _Text = Field(max_length=128, description="该来源中的稳定分组编号")
+    title: _Text = Field(max_length=256, description="来自检索快照的分组名称")
+
+
 class ResourcePlaylist(_Contract):
     """
     候选所属的公开播放列表。列表只表示收录关系，不能替代视频作者身份。
@@ -207,6 +220,17 @@ class Resource(_MediaSelection):
     season_episode_count: Optional[PositiveInt] = Field(
         default=None, exclude_if=lambda value: value is None,
         description="来源提供的该季分集总数，仅供展示，未知时省略，不限定可选集号",
+    )
+    season_episode_numbers: tuple[PositiveInt, ...] = Field(
+        default=(), max_length=1000, exclude_if=lambda value: not value,
+        description="手动选集预览用的本季实际集号，不授予交付权限",
+    )
+    library_episodes: tuple[PositiveInt, ...] = Field(
+        default=(), max_length=1000, exclude_if=lambda value: not value,
+        description="来源已核实入库的本季集号，仅供预览",
+    )
+    can_subscribe: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="来源允许用户另行确认本季分组订阅",
     )
     episode_choices: tuple[PositiveInt, ...] = Field(
         default=(), max_length=1000, exclude_if=lambda value: not value,
@@ -337,6 +361,8 @@ class ResourceSource(Protocol):
     ``known_ids`` 为本次快照中该列表已有资源编号的元组。列表还有未读取的候选时在返回的列表上标记可继续。
     可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
     未实现时不参与订阅，手动检索不会因此触发自动获取。
+    可额外实现异步方法 ``search_group_subscription(request, kind, group_id)``。请求范围是指定季的本轮缺集。
+    kind 为 author 或 playlist，返回的每条候选都要携带真实发布者或列表成员关系，不得回退到其他范围。
     """
 
     @property

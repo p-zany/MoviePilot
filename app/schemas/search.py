@@ -46,6 +46,37 @@ class SearchPlaylistRequest(_SearchResourceAnchor):
     playlist_id: str = Field(min_length=1, max_length=128, description="锚点视频所属的可继续读取的播放列表编号")
 
 
+class ResourceAuthorSubscription(SearchAuthorRequest):
+    """
+    针对本人整季检索中未归入列表的真实发布频道执行订阅操作。
+    """
+
+    action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除该频道")
+
+
+class ResourcePlaylistSubscription(SearchPlaylistRequest):
+    """
+    针对本人整季检索中确切收录锚点视频的播放列表执行订阅操作。
+    """
+
+    action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除该列表")
+
+
+class ResourceSubscriptionStatus(BaseModel):
+    """
+    自己的剧季订阅及其已核对分组。不存在的字段省略，不返回其他账号和内部标识。
+    """
+
+    subscription_id: Optional[int] = Field(
+        default=None, exclude_if=lambda value: value is None, description="活动订阅标识",
+    )
+    kind: Optional[Literal["author", "playlist"]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="已绑定的分组类型",
+    )
+    group_id: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="分组编号")
+    title: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="分组名称")
+
+
 class SearchSourcePage(BaseModel):
     """
     单页 SSE 的来源结果；客户端持有页号并回传 source，原始页摘要由后端缓存。

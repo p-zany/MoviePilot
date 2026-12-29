@@ -464,7 +464,7 @@ class SystemService:
             elif success is None:
                 success = True
             return SystemOperationResult(bool(success), message)
-        if key not in {item.value for item in SystemConfigKey}:
+        if key == SystemConfigKey.SubscribeResourceGroups.value or key not in {item.value for item in SystemConfigKey}:
             return SystemOperationResult(False, f"配置项 '{key}' 不存在")
         if key == SystemConfigKey.NotificationTemplates.value:
             return SystemOperationResult(False, "通知模板必须携带 expected_revision，通过系统设置条件更新保存")

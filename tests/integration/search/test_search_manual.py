@@ -1059,6 +1059,7 @@ async def author_search(resource_search):
         type_id="video.clip", source_id="sample.source", resource_id="one", title="原始视频",
         media_source="themoviedb", media_id="7", media_type="电视剧", season=0, episodes=(2,),
         author_id="a", author_name="同名作者", can_expand=True, source_order=1,
+        season_episode_numbers=(2, 5), library_episodes=(5,),
         registration_id=registration.registration_id, view_only=True,
         playlists=(ResourcePlaylist(id="both", title="跨作者列表", can_expand=True),),
     )
@@ -1074,6 +1075,48 @@ async def author_search(resource_search):
     })
     await owner.async_save_search_context(17, context)
     return owner, registration.source.search_author, origin, context
+
+
+@pytest.mark.asyncio
+async def test_subscription_group_requires_whole_season_personal_registered_anchor(author_search, monkeypatch):
+    """
+    缓存恢复实际集号及入库预览。单集查询、伪造列表和他人搜索不能授权剧季订阅。
+    """
+    from app.schemas.search import ResourcePlaylistSubscription
+
+    owner, _, item, context = author_search
+    registry = owner.pluginmanager.resource_registry
+    source = registry.source_snapshot()[0].source
+    source.search_subscription = AsyncMock(return_value=[])
+    source.search_group_subscription = AsyncMock(return_value=[])
+    monkeypatch.setattr(registry, "staged_provider", lambda *_: object())
+    anchor = ResourcePlaylistSubscription(
+        **_anchor(item).model_dump(exclude={"author_id"}), playlist_id="both", action="bind",
+    )
+    restored = (await owner.async_last_search_context(17)).results[0].resource
+    assert restored.season_episode_numbers == (2, 5) and restored.library_episodes == (5,)
+    with pytest.raises(ValueError):
+        await owner.resource_subscription_anchor(17, anchor, bind=False)
+    context.params["episode"] = ""
+    await owner.async_save_search_context(17, context)
+    with pytest.raises(ValueError):
+        await owner.resource_subscription_anchor(17, anchor, bind=True)
+    group, request, _ = await owner.resource_subscription_anchor(17, anchor, bind=False)
+    assert group.group_id == "both" and request.season == 0 and not request.episodes
+    context.results[0].resource = item.model_copy(update={"can_subscribe": True, "view_only": False})
+    await owner.async_save_search_context(17, context)
+    assert (await owner.resource_subscription_anchor(17, anchor, bind=True))[0] == group
+    for user_id, value in (
+        (18, anchor), (17, _anchor(item)), (17, anchor.model_copy(update={"playlist_id": "other"})),
+        (17, anchor.model_copy(update={"registration_id": "stale"})),
+    ):
+        with pytest.raises(ValueError):
+            await owner.resource_subscription_anchor(user_id, value, bind=True)
+    context.results[0].resource = context.results[0].resource.model_copy(update={"playlists": ()})
+    await owner.async_save_search_context(17, context)
+    channel, _, _ = await owner.resource_subscription_anchor(17, _anchor(item), bind=True)
+    assert channel.kind == "author" and channel.group_id == "a"
+    source.search_group_subscription.assert_not_awaited()
 
 
 @pytest.mark.asyncio

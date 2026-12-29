@@ -250,12 +250,14 @@ async def test_update_setting_routes_runtime_and_persistent_values() -> None:
 
     runtime_result = await service.update_setting("PORT", 3001)
     unknown_result = await service.update_setting("UNKNOWN_KEY", True)
+    internal_result = await service.update_setting(SystemConfigKey.SubscribeResourceGroups.value, {"forged": {}})
     persistent_result = await service.update_setting(
         SystemConfigKey.IndexerSites.value, [1, None, 2]
     )
 
     assert runtime_result.success is True
     assert unknown_result.success is False
+    assert internal_result.success is False
     assert persistent_result.success is True
     dependencies.system_config.async_set_with_normalized_value.assert_awaited_once_with(
         SystemConfigKey.IndexerSites.value, [1, 2]

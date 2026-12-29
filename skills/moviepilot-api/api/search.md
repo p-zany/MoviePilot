@@ -51,7 +51,7 @@ Identity scope: `bound_user`; required role: `user`.
 - `body`: none
 - **Agent note:** `media_id` is a **path** parameter and MUST be nested under `path_params`. Never flatten it to the top level or place it inside `query`, otherwise the gateway rejects with `invalid_input`. The same rule applies to every `*`-marked path parameter across this document set (`media_type`, `site_id`, …).
 
-- For a single TV episode, pass `mtype=tv`, a nonnegative `season` (0 for specials), and a positive integer `episode`. A torrent may cover a wider range. Show `resource.match_warning` to the user and leave uncertain matches for manual review. Channel search, playlist continuation, and episode choices are Web-only.
+- For a single TV episode, pass `mtype=tv`, a nonnegative `season` (0 for specials), and a positive integer `episode`. A torrent may cover a wider range. Show `resource.match_warning` to the user and leave uncertain matches for manual review. Channel search, playlist continuation, episode choices, batch delivery, and group subscriptions are Web-only.
 
 #### Candidate Selection and Empty-Result Retries
 

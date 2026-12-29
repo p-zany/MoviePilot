@@ -418,6 +418,9 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         operations=_LIST_SCALAR_OPERATIONS,
         dependencies=(SystemConfigKey.UserFilterRuleGroups.value,),
     ),
+    SystemConfigKey.SubscribeResourceGroups: _internal_contract(
+        "subscribe_defaults", Optional[dict[str, JsonData]], sensitive=True,
+    ),
     SystemConfigKey.SubscribeFilterRuleGroups: _contract(
         "filter_defaults",
         Optional[list[str]],

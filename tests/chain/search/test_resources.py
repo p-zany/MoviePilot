@@ -450,6 +450,53 @@ async def test_episode_details_preserve_scope_and_separate_manual_and_subscripti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["author", "playlist"])
+async def test_group_subscription_checks_plugin_and_membership_without_fallback(kind):
+    """
+    指定订阅只调用对应实例的分组能力，二次核对真实成员，禁止回退普通订阅或手动检索。
+    """
+    from app.domain.resources import ResourcePlaylist, SubscriptionGroup
+
+    media = _movie()
+    media.type = MediaType.TV
+    item = _video().model_copy(update={
+        "media_type": "电视剧", "season": 0, "episodes": (2,), "author_id": "channel",
+        "playlists": (ResourcePlaylist(id="list", title="剧集"),) if kind == "playlist" else (),
+        "can_subscribe": True, "library_episodes": (1,), "season_episode_numbers": (1, 2),
+    })
+    source, other = _source("first", item), _source("other")
+    source.search_subscription = other.search_subscription = AsyncMock(return_value=[item])
+    other.search_group_subscription = AsyncMock(return_value=[])
+    source.search_group_subscription = AsyncMock(return_value=[
+        item, item.model_copy(update={"resource_id": "wrong", "author_id": "foreign", "playlists": ()}),
+        item.model_copy(update={"resource_id": "low", "match_level": "low"}),
+    ])
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source, other), providers=(_provider(),)))
+    manual, = await resources.search_resources(media, registry=registry)
+    assert manual.can_subscribe and manual.library_episodes == (1,) and manual.season_episode_numbers == (1, 2)
+    single, = await resources.search_resources(media, registry=registry, season=0, episodes=(2,))
+    assert not single.can_subscribe
+    group = SubscriptionGroup(
+        plugin_id="Demo", source_id="first", type_id="demo.video", kind=kind, title="节目",
+        group_id="list" if kind == "playlist" else "channel",
+    )
+    query = {"season": 0, "episodes": (2,), "registry": registry}
+    result, = await resources.search_subscription_resources(media, group=group, **query)
+    assert result.resource_id == "one" and result.can_download
+    assert not result.can_subscribe and not result.library_episodes and not result.season_episode_numbers
+    assert source.search_group_subscription.await_args.args[1:] == (group.kind, group.group_id)
+    stale = group.model_copy(update={"plugin_id": "Different"})
+    assert not await resources.search_subscription_resources(media, group=stale, **query)
+    source.search_group_subscription.assert_awaited_once()
+    del source.search_group_subscription
+    assert not await resources.search_subscription_resources(media, group=group, **query)
+    source.search_subscription.assert_not_awaited()
+    other.search_group_subscription.assert_not_awaited()
+    assert source.search.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_subscription_only_uses_opted_in_source_and_known_provider() -> None:
     """
     普通搜索来源不参与自动下载。失去获取方后，即使搜索来源报告可下载也不会提交。

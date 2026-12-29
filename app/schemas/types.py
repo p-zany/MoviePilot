@@ -480,6 +480,8 @@ class SystemConfigKey(Enum):
     SearchFilterRuleGroups = "SearchFilterRuleGroups"
     # 订阅默认过滤规则组
     SubscribeFilterRuleGroups = "SubscribeFilterRuleGroups"
+    # 本人剧季订阅已核对的在线来源分组
+    SubscribeResourceGroups = "SubscribeResourceGroups"
     # 补全搜索策略：smart 默认、full 全量、single_page 仅第一页；洗版始终全量
     SubscribeSearchStrategy = "SubscribeSearchStrategy"
     # 订阅默认参数

@@ -83,6 +83,35 @@ async def _submit(selection: ResourceDownloadRequest = _SELECTION) -> str | None
 
 
 @pytest.mark.asyncio
+async def test_batch_expiry_is_distinct_from_an_individual_failure(movie):
+    """
+    预览后的旧视频身份和重载均须停止队列。某一集交付失败可继续下一集。
+    """
+    registration = movie.row.resource.registration_id
+
+    async def submit():
+        """
+        测试同一批次的身份约束不会改变下载历史编号。
+        """
+        return await acquisition.acquire_resource(_SELECTION, user_id=7, registration_id=registration)
+
+    with pytest.raises(acquisition.ResourceSelectionExpired):
+        await acquisition.acquire_resource(_SELECTION, user_id=7, registration_id="stale")
+    movie.row.media_info_is_target = False
+    with pytest.raises(acquisition.ResourceSelectionExpired):
+        await submit()
+    movie.row.media_info_is_target = True
+    movie.provider.acquire.assert_not_awaited()
+    movie.provider.acquire.side_effect = ValueError("单项失败")
+    assert await submit() is None
+    movie.provider.acquire.side_effect = None
+    assert await submit() == await _submit()
+    movie.registry.replace("Demo", movie.capabilities)
+    with pytest.raises(acquisition.ResourceSelectionExpired):
+        await submit()
+
+
+@pytest.mark.asyncio
 async def test_only_live_snapshot_can_be_retried_with_same_history_key(movie) -> None:
     """
     重新注册同一实例也必须重新搜索，搜索后同一身份仍映射到持久历史编号。
@@ -542,6 +571,7 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     movie.row.media_info.type = "电视剧"
     candidate = movie.row.resource.model_copy(update={
         "media_type": "电视剧", "season": 0, "episode_choices": (2, 5), "match_warning": "集号未知",
+        "season_episode_numbers": (2, 5), "library_episodes": (5,), "can_subscribe": True,
         "season_episode_count": 32, "playlists": (ResourcePlaylist(id="list", title="剧集", can_expand=True),),
     })
     movie.row.resource = candidate
@@ -558,7 +588,8 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     delivered = await _submit(selection)
     request = movie.provider.acquire.await_args.args[0]
     assert delivered and request.resource.episodes == (2,) and not request.resource.episode_choices
-    assert "season_episode_count" not in request.resource.model_dump()
+    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "can_subscribe"}
+    assert not fields.intersection(request.resource.model_dump())
     assert not request.resource.playlists and movie.row.resource.playlists[0].can_expand
     assert movie.row.resource.season_episode_count == 32
     assert movie.row.resource.episodes == () and movie.row.resource.episode_choices == (2, 5)

@@ -359,11 +359,12 @@ def test_resource_public_author_and_playlist_round_trip() -> None:
     """
     列表只记录收录关系。资源缓存允许安全公开链接，非法地址局部省略，元组和严格数值不放宽。
     """
-    assert "season_episode_count" not in Resource(**_CLIP).model_dump()
+    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "can_subscribe"}
+    assert not fields.intersection(Resource(**_CLIP).model_dump())
     safe = "https://video.example.org/playlist?list=demo"
     video = Resource(
         **_CLIP, match_level="possible", match_warning="未知集号", season=0, episode_choices=(2, 4),
-        season_episode_count=2,
+        season_episode_count=2, season_episode_numbers=(2, 4), library_episodes=(4,), can_subscribe=True,
         author_id="real", author_name="作者", source_order=0, author_url="https://video.example.org/channel/real",
         playlists=[{"id": "public", "title": "收录", "page_url": safe, "can_expand": True},
                    {"id": "other", "title": "其他", "page_url": f"{safe}&token=private"}],
@@ -375,6 +376,8 @@ def test_resource_public_author_and_playlist_round_trip() -> None:
     assert not restored.playlists[1].can_expand and "can_expand" not in restored.playlists[1].model_dump()
     assert restored.author_id == "real" and restored.episode_choices == (2, 4)
     for invalid in ({"author_id": " fake"}, {"source_order": -1}, {"match_level": "91%"},
+                    {"season_episode_numbers": (0,)}, {"library_episodes": (True,)}, {"can_subscribe": 1},
+                    {"season_episode_numbers": (1,) * 1001}, {"library_episodes": (1,) * 1001},
                     {"episode_choices": (False,)}, {"episode_choices": (0,)}, {"view_only": "true"},
                     {"season_episode_count": True}, {"season_episode_count": "2"}, {"season_episode_count": 0},
                     {"playlists": [{"id": "public", "title": "收录", "can_expand": 1}]},

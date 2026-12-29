@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "92"
+MOVIEPILOT_API_SKILL_VERSION = "93"
 DATABASE_OPERATION_SKILL_VERSION = "24"
 
 
@@ -434,7 +434,7 @@ _OPERATION_NOTES: dict[str, list[str]] = {
         "- For a single TV episode, pass `mtype=tv`, a nonnegative `season` (0 for specials), "
         "and a positive integer `episode`. A torrent may cover a wider range. "
         "Show `resource.match_warning` to the user and leave uncertain matches for manual review. "
-        "Channel search, playlist continuation, and episode choices are Web-only.",
+        "Channel search, playlist continuation, episode choices, batch delivery, and group subscriptions are Web-only.",
         "",
         "#### Candidate Selection and Empty-Result Retries",
         "",

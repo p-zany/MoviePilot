@@ -26,6 +26,7 @@ from app.api.dependencies.auth import (
     get_current_active_superuser_async,
     get_current_active_user,
     get_current_active_user_async,
+    get_current_web_superuser_async,
 )
 from app.api.dependencies.subscription import (
     get_delete_subscribe_command,
@@ -87,6 +88,7 @@ from app.application.subscription.query import SubscriptionQueryService
 from app.application.subscription.status import SubscriptionExecutionStatusService
 from app.chain.subscribe.calendar import SubscribeCalendarChain
 from app.chain.subscribe.facade import SubscribeChain
+from app.chain.subscribe.resources import manage_resource_group
 from app.domain.context import MediaInfo
 from app.domain.metainfo import MetaInfo
 from app.runtime.execution import run_in_threadpool
@@ -97,6 +99,9 @@ from app.schemas.common import IdData as _SchemaIdData
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
+from app.schemas.search import ResourceAuthorSubscription as _SchemaResourceAuthorSubscription
+from app.schemas.search import ResourcePlaylistSubscription as _SchemaResourcePlaylistSubscription
+from app.schemas.search import ResourceSubscriptionStatus as _SchemaResourceSubscriptionStatus
 from app.schemas.subscribe import SubscrbieInfo as _SchemaSubscrbieInfo
 from app.schemas.subscribe import Subscribe as _SchemaSubscribe
 from app.schemas.subscribe import SubscribeDeletionResult as _SchemaSubscribeDeletionResult
@@ -321,6 +326,36 @@ async def list_subscribes(
         response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count_public())
     subscribes = await query.list_public(page=page, count=count)
     return await _attach_execution_status(subscribes, status_service)
+
+
+@router.post(
+    "/resource/group",
+    summary="查询或选择剧季订阅的在线分组",
+    response_model=_SchemaResponse[_SchemaResourceSubscriptionStatus],
+)
+async def subscribe_resource_group(
+    anchor: _SchemaResourceAuthorSubscription | _SchemaResourcePlaylistSubscription,
+    current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
+) -> Any:
+    """
+    仅限本人网页管理员。绑定会创建或复用本人的普通剧季订阅，解除保留订阅并恢复来源原有自动规则。
+
+    :param anchor: 本人最近整季搜索中的频道或列表锚点及操作，绑定或切换前由用户明确确认
+    :param current_user: 宿主核实的本地管理员
+    :return: 仅公开本人订阅编号和当前分组信息；无订阅时返回空对象
+    """
+    if getattr(current_user, "account_type", None) != "local":
+        raise HTTPException(status_code=403, detail="请使用管理员账号登录后提交资源")
+    chain = SubscribeChain()
+    try:
+        result = await manage_resource_group(
+            chain, chain.async_add, anchor, user_id=current_user.id, username=current_user.name,
+            identity=current_user.notification_identity,
+        )
+    except Exception as error:  # noqa: BLE001
+        logger.warning(f"在线分组订阅操作未完成（{type(error).__name__}）")
+        return _SchemaResponse(success=False, message="请检查订阅、来源及筛选设置后重新搜索")
+    return _SchemaResponse(success=True, data=result)
 
 
 @router.post(

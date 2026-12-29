@@ -54,7 +54,7 @@ async def get_setting(
     """
     查询系统设置（仅管理员）。
     """
-    if key == SystemConfigKey.ChannelSettings.value:
+    if key in {SystemConfigKey.ChannelSettings.value, SystemConfigKey.SubscribeResourceGroups.value}:
         raise HTTPException(status_code=404, detail="配置项不存在")
     if key == SystemConfigKey.Notifications.value:
         config = get_configured_system_config()

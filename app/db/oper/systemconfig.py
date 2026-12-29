@@ -171,7 +171,9 @@ class SystemConfigOper(DbOper, metaclass=Singleton):
                 """
                 锁定配置行，把关联写入与最终配置值放入同一事务。
                 """
-                if db.get_bind().dialect.name == "sqlite" and key == SystemConfigKey.ChannelSettings.value:
+                if db.get_bind().dialect.name == "sqlite" and key in {
+                    SystemConfigKey.ChannelSettings.value, SystemConfigKey.SubscribeResourceGroups.value,
+                }:
                     # SQLite 不支持行级 FOR UPDATE，先取得写锁再加载最新快照。
                     db.execute(
                         update(SystemConfig)

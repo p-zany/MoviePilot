@@ -1698,6 +1698,11 @@
       "enum_name": "SubscribeReport",
       "source_file": "app/schemas/types.py"
     },
+    "SubscribeResourceGroups": {
+      "description": "本人剧季订阅已核对的在线来源分组",
+      "enum_name": "SubscribeResourceGroups",
+      "source_file": "app/schemas/types.py"
+    },
     "SubscribeSearchStrategy": {
       "description": "补全搜索策略：smart 默认、full 全量、single_page 仅第一页；洗版始终全量",
       "enum_name": "SubscribeSearchStrategy",

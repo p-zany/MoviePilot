@@ -156,6 +156,7 @@ def test_structured_sensitive_settings_preserve_non_secret_match_fields() -> Non
 @pytest.mark.parametrize("key,mode", [
     (SystemConfigKey.Notifications, "dedicated_operation"),
     (SystemConfigKey.ChannelSettings, "internal_state"),
+    (SystemConfigKey.SubscribeResourceGroups, "internal_state"),
     (SystemConfigKey.MediaServerUserCredentials, "internal_state"),
 ])
 def test_channel_and_media_credentials_keep_dedicated_write_boundaries(key, mode) -> None:
@@ -342,14 +343,23 @@ def test_missing_notification_user_policy_contract_and_legacy_default(monkeypatc
     assert notification.get_notification_missing_user_policy(MessageType.Download) == "admin"
 
 
-def test_generic_setting_read_hides_channel_credentials_before_storage_access():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [SystemConfigKey.ChannelSettings, SystemConfigKey.SubscribeResourceGroups])
+async def test_generic_setting_read_hides_channel_credentials_before_storage_access(key):
     """
-    通用配置读取不触达渠道凭据存储，避免专用资源建立后仍有第二个泄露入口。
+    通用配置读取不触达渠道凭据或个人订阅存储，避免专用资源建立后仍有第二个泄露入口。
     """
+    from fastapi import HTTPException
+
+    from app.api.endpoints.settings import get_setting
+
+    with pytest.raises(HTTPException) as error:
+        await get_setting(key.value, MagicMock())
+    assert error.value.status_code == 404
     runtime, system = MagicMock(), MagicMock()
-    system.get.side_effect = AssertionError("不得读取渠道凭据")
+    system.get.side_effect = AssertionError("不得读取内部配置")
     service = settings_module.SystemSettingsService(runtime, system, AsyncMock())
-    spec = ALL_SETTING_SPECS[SystemConfigKey.ChannelSettings.value]
+    spec = ALL_SETTING_SPECS[key.value]
     assert service._load(spec) is None
     system.get.assert_not_called()
 

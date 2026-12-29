@@ -20,7 +20,7 @@ from app.application.download.failures import DownloadFailureSnapshot
 from app.application.download.pending import DownloadPendingSnapshot
 from app.application.history import get_download_owner
 from app.application.site.observation import report_site_search_outcome, report_site_search_page
-from app.application.subscription.contract import SubscriptionSnapshot, build_subscribe_meta
+from app.application.subscription.contract import SUBSCRIPTION_CREATED, SubscriptionSnapshot, build_subscribe_meta
 from app.application.subscription.priority import (
     build_full_pack_first_no_exists,
     should_prefer_full_pack_for_initial_download,
@@ -1082,6 +1082,154 @@ def _version(episode=None, *, source="online", season=1):
         media_id="1", season=season if episode else None, episodes=(episode,) if episode else (),
         can_download=True,
     )
+
+
+@pytest.fixture
+def subscription_group(resource_search, monkeypatch):
+    """
+    使用真实订阅编排与内存持久化边界，模拟本人整季锚点和可原子修改的宿主配置。
+    """
+    from app.domain.resources import SearchRequest, SubscriptionGroup
+    from app.schemas.search import ResourceAuthorSubscription
+
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], activity_key="active")
+    repository = scope.chain.subscription_repository
+    repository.async_list_by_media_identity = AsyncMock(side_effect=lambda *_: [scope.current["value"]])
+    repository.async_get = AsyncMock(side_effect=lambda _: scope.current["value"])
+    repository.async_list = AsyncMock(side_effect=lambda: [scope.current["value"]])
+    scope.storage = {SystemConfigKey.SubscribeResourceGroups: {"expired": {}}}
+
+    async def commit(key, mutation):
+        """
+        不允许配置交付期间修改共享快照对象。
+        """
+        _, scope.storage[key] = mutation(scope.storage.get(key))
+
+    scope.save = AsyncMock(side_effect=commit)
+    config = SimpleNamespace(get=scope.storage.get, async_update_atomically=scope.save)
+    monkeypatch.setattr(subscribe_resources, "get_configured_system_config", lambda: config)
+    group = SubscriptionGroup(
+        plugin_id="Demo", source_id="online", type_id="test.video", kind="author", group_id="one", title="频道",
+    )
+    context = SearchRequest(query="Example Show", media_id="1", media_type="电视剧", media_source="themoviedb", season=1)
+    anchor = ResourceAuthorSubscription(
+        media_id="1", media_type="电视剧", media_source="themoviedb", season=1, source_id="online",
+        type_id="test.video", resource_id="first", registration_id="batch", author_id="one", action="bind",
+    )
+
+    async def resolve(_user, request, *, bind):
+        """
+        分组归属已由搜索层测试，此处仅更换稳定的频道编号。
+        """
+        assert bind == (request.action == "bind")
+        return group.model_copy(update={"group_id": request.author_id}), context, "revision"
+
+    monkeypatch.setattr(subscribe_resources, "SearchChain", lambda: SimpleNamespace(resource_subscription_anchor=resolve))
+    scope.create = AsyncMock()
+
+    async def apply(action="bind", author_id="one"):
+        """
+        模拟网页管理员从确认框提交。
+        """
+        return await subscribe_resources.manage_resource_group(
+            scope.chain, scope.create, anchor.model_copy(update={"action": action, "author_id": author_id}),
+            user_id=1, username="admin", identity="account",
+        )
+
+    scope.apply = apply
+    return scope
+
+
+@pytest.mark.asyncio
+async def test_group_switch_revokes_old_scan_and_unbind_preserves_subscription(subscription_group):
+    """
+    复用本人订阅，绑定切换中撤销旧扫描，解除后继续普通订阅。活动编号不同不能继承。
+    """
+    scope = subscription_group
+    assert (await scope.apply("inspect")).model_dump() == {"subscription_id": 31}
+    assert (await scope.apply()).group_id == "one"
+    assert set(scope.storage[SystemConfigKey.SubscribeResourceGroups]) == {"active"}
+    assert (await scope.apply("inspect")).group_id == "one"
+
+    async def change(*_, **kwargs):
+        """
+        让首次扫描在获取候选时切换频道，后续不能提交旧频道的结果。
+        """
+        assert kwargs["group"].group_id == "one"
+        assert (await scope.apply("bind", "two")).group_id == "two"
+        return [_version(1)]
+
+    scope.lookup.side_effect = change
+    await _run_resource_search(scope)
+    scope.delivery.assert_not_awaited()
+    with pytest.raises(ValueError):
+        await scope.apply("unbind")
+    assert (await scope.apply("inspect")).group_id == "two"
+    old = scope.current["value"]
+    scope.current["value"] = replace(old, activity_key="new")
+    assert (await scope.apply("inspect")).group_id is None
+    scope.current["value"] = old
+    assert (await scope.apply("unbind", "two")).model_dump() == {"subscription_id": 31}
+    assert scope.storage[SystemConfigKey.SubscribeResourceGroups] == {}
+    scope.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_group_creation_starts_paused_and_activates_only_after_commit(subscription_group, fail):
+    """
+    同一剧季的并发操作不得串用旧授权。新订阅先暂停，绑定事务失败时不自动放开来源。
+    """
+    scope = subscription_group
+    repository = scope.chain.subscription_repository
+    repository.async_list_by_media_identity = AsyncMock(return_value=[])
+
+    async def create(**kwargs):
+        """
+        模拟原生新增，先执行写入前权限复核，再按指定状态建立活动记录。
+        """
+        assert kwargs["state"] == "S" and kwargs["owner_scope"]
+        await kwargs["_authorize"]()
+        with pytest.raises(ValueError):
+            await scope.apply()
+        scope.current["value"] = replace(scope.current["value"], state="S")
+        return 31, SUBSCRIPTION_CREATED
+
+    scope.create.side_effect = create
+    if fail:
+        scope.save.side_effect = RuntimeError("数据库写入失败")
+        with pytest.raises(RuntimeError):
+            await scope.apply()
+        assert scope.current["value"].state == "S"
+        await _run_resource_search(scope)
+        scope.lookup.assert_not_awaited()
+    else:
+        assert (await scope.apply()).group_id == "one"
+        assert scope.current["value"].state == "N"
+
+
+@pytest.mark.asyncio
+async def test_group_never_reassigns_another_owner_or_resumes_paused_or_filtered_records(subscription_group):
+    """
+    不得认领其他管理员的同季记录，暂停、受限订阅和权限变更均不允许绑定。
+    """
+    scope = subscription_group
+    original = scope.current["value"]
+    scope.create.return_value = (31, "订阅已存在")
+    scope.current["value"] = replace(original, owner_identity="someone-else")
+    assert (await scope.apply("inspect")).model_dump() == {}
+    with pytest.raises(ValueError):
+        await scope.apply()
+    for update in ({"state": "S"}, {"sites": [1]}, {"filter": "custom"}, {"activity_key": None}):
+        scope.current["value"] = replace(original, **update)
+        with pytest.raises(ValueError):
+            await scope.apply()
+    scope.current["value"] = original
+    scope.user.is_superuser = False
+    with pytest.raises(ValueError):
+        await scope.apply()
+    scope.save.assert_not_awaited()
 
 
 @pytest.mark.asyncio

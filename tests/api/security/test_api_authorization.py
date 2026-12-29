@@ -774,6 +774,45 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
 
 
+def test_group_subscription_requires_local_admin_and_strict_anchor(permission_api, monkeypatch):
+    """
+    仅允许本人登录的本地管理员，锚点须严格二选一，不接收活动、账号或分组名称。
+    """
+    client, user, _ = permission_api
+    client.app.include_router(subscribe_endpoint.router, prefix="/subscribe")
+    user.notification_identity = "owner"
+    user.account_type = "local"
+    headers = {"Authorization": "Bearer fixture"}
+    client.app.dependency_overrides[verify_token] = lambda: TokenPayload(
+        sub=user.id, purpose="authentication", super_user=True,
+    )
+    path = "/subscribe/resource/group"
+    body = {
+        "source_id": "demo", "type_id": "demo.video", "resource_id": "one", "registration_id": "batch",
+        "media_source": "themoviedb", "media_id": "123", "media_type": "电视剧", "season": 1,
+        "action": "inspect", "playlist_id": "list",
+    }
+    operation = AsyncMock(return_value={})
+    monkeypatch.setattr(subscribe_endpoint, "SubscribeChain", Mock())
+    monkeypatch.setattr(subscribe_endpoint, "manage_resource_group", operation)
+    assert client.post(path, headers=headers, json=body).status_code == 403
+    user.is_superuser = True
+    assert client.post(path, json=body).status_code == 403
+    user.account_type = "channel"
+    assert client.post(path, headers=headers, json=body).status_code == 403
+    user.account_type = "local"
+    for extra in ({"author_id": "x"}, {"action": "create"}, {"title": "xx"}, {"subscription_id": 8},
+                  {"user_id": user.id}, {"season": True}, {"activity_key": "a"}, {"episodes": [2]}):
+        assert client.post(path, headers=headers, json={**body, **extra}).status_code == 422
+    operation.assert_not_awaited()
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 200 and response.json()["data"] == {}
+    assert operation.await_args.kwargs == {"user_id": user.id, "username": user.name, "identity": "owner"}
+    operation.side_effect = ValueError("private")
+    response = client.post(path, headers=headers, json={**body, "action": "bind"})
+    assert not response.json()["success"] and "private" not in response.text
+
+
 def test_resource_download_requires_personal_admin_token_and_identity_only(permission_api, monkeypatch):
     """
     固定凭据和渠道令牌不能代办，正文限电影或单集身份及可选的核对确认，归属来自服务端。
@@ -790,12 +829,14 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
         "media_source": "themoviedb", "media_type": "电影", "media_id": "123",
     }
 
-    async def acquire(selection, *, user_id):
+    async def acquire(selection, *, user_id, registration_id):
         """
         校验账号和资源身份，确认标记不进入身份序列化。
         """
         assert user_id == user.id and get_download_owner() == user.notification_identity
         assert selection.model_dump(mode="json") == body
+        if registration_id:
+            raise download_endpoint.ResourceSelectionExpired
         return "resource:demo"
 
     operation = AsyncMock(side_effect=acquire)
@@ -833,10 +874,12 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
         assert client.post(path, headers=headers, json={**body, "confirm_match": invalid}).status_code == 422
     assert client.post(path, headers=headers, json={**body, "confirm_match": True}).status_code == 200
     assert operation.await_count == 3 and operation.await_args.args[0].confirm_match
+    stale = client.post(path + "?registration_id=stale", headers=headers, json={**body, "confirm_match": True})
+    assert stale.status_code == 409
     del body["season"], body["episodes"]
     body["media_type"] = "电影"
     assert client.post(path, headers=headers, json={**body, "confirm_match": True}).status_code == 200
-    assert operation.await_count == 4 and operation.await_args.args[0].confirm_match
+    assert operation.await_count == 5 and operation.await_args.args[0].confirm_match
 
 
 @pytest.mark.parametrize("suffix", ["", "/stream"])
