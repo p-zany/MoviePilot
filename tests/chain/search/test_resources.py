@@ -495,6 +495,35 @@ async def test_single_episode_search_keeps_only_target_or_readonly_warning() -> 
 
 
 @pytest.mark.asyncio
+async def test_playlist_capability_is_independent_and_only_projected_for_manual_tv() -> None:
+    """
+    只有真实异步列表能力和精确剧集搜索才允许补读，不要求存在发布者，也不向订阅授予入口。
+    """
+    from app.domain.resources import ResourcePlaylist
+
+    media = _movie()
+    media.type = MediaType.TV
+    group = ResourcePlaylist(id="list", title="剧集", can_expand=True)
+    item = _video().model_copy(update={
+        "media_type": "电视剧", "season": 0, "episodes": (2,), "can_expand": True, "playlists": (group,),
+    })
+    source = _source("first", item)
+    source.search_playlist = Mock()
+    source.search_subscription = AsyncMock(return_value=[item])
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    readonly, = await resources.search_resources(media, registry=registry)
+    assert not readonly.playlists[0].can_expand and group.can_expand
+    source.search_playlist = AsyncMock()
+    manual, = await resources.search_resources(media, registry=registry)
+    assert not manual.can_expand and manual.playlists[0].can_expand
+    keyword, = await resources.search_resources(media, raw_title=True, registry=registry)
+    auto, = await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry)
+    assert not keyword.playlists[0].can_expand and not auto.playlists[0].can_expand
+    source.search_playlist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_subscription(monkeypatch):
     """
     来源不能构造不存在的分集，也不能在选择一集时增加范围。TMDb 失败时仍可浏览，订阅保持严选。

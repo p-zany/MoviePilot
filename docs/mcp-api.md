@@ -418,15 +418,22 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 - 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
   不可送入种子下载接口。检索返回的对象不授予下载权限。
 
-### 按发布者展开剧集候选
+### 补查剧集候选
 
-Web 端使用原有搜索权限调用 `POST /api/v1/search/resource/author`。仅限本人最近详情搜索中 `can_expand=true` 的剧集候选。
-请求体只传该条记录的 `media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id`、`author_id` 和 `registration_id`。
-宿主恢复原始检索条件，保持指定单集限制。每个账号同时只能发起一次频道查询。
+Web 端使用原有搜索权限，只能补查本人最近一次剧集详情搜索中的候选。展开已加载的视频无需调用接口。
 
-`success=true` 时，`data` 为新增或补充列表归属的候选上下文数组。按原视频身份合并，重复视频只更新 `playlists`，不替换已有目标和交付权限。
-成功后关闭本组的频道查询入口，空数组也表示本组查询结束。展开已加载的视频无需调用此接口。失败保留已有候选。搜索被替换或来源重载后须使用新搜索结果。
-该接口和下方的下载接口均未新增 Agent 操作。
+| 接口 | 锚点要求 | 请求体中的分组字段 |
+|---|---|---|
+| `POST /api/v1/search/resource/author` | 视频的 `resource.can_expand=true` | 真实发布者的 `author_id` |
+| `POST /api/v1/search/resource/playlist` | 视频的 `resource.playlists` 中指定列表的 `can_expand=true` | 该列表的 `playlist_id` |
+
+请求体还须传锚点记录的 `media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id` 和 `registration_id`。
+宿主从快照恢复检索目标、单集要求和该列表的全部已知视频编号。每个账号同时只能发起一次频道或列表补查。
+
+`success=true` 时，`data` 为新增或补充列表归属的候选上下文数组。按原视频身份合并，重复视频只更新 `playlists`，保留已有目标和交付权限。
+频道查询成功后关闭该频道的查询入口。列表补查只增加该列表的成员，允许跨频道。
+如果任一返回成员在该列表上标记 `can_expand=true`，则该列表所有成员均可继续读取，否则全部关闭。空数组表示本组查询结束。
+失败保留已有候选，搜索被替换或来源重载后须使用新搜索结果。上述补查和下方的下载接口均未新增 Agent 操作。
 
 ### 电影与单集资源下载
 

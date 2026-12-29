@@ -533,6 +533,8 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     """
     用户的人工选集必须命中已核实的本季范围。已知集号、过期或只读候选不能重新绑定。
     """
+    from app.domain.resources import ResourcePlaylist
+
     selection = ResourceDownloadRequest(
         **{**_SELECTION.model_dump(), "media_type": "电视剧"}, season=0, episodes=(2,), confirm_match=True,
     )
@@ -540,7 +542,7 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     movie.row.media_info.type = "电视剧"
     candidate = movie.row.resource.model_copy(update={
         "media_type": "电视剧", "season": 0, "episode_choices": (2, 5), "match_warning": "集号未知",
-        "season_episode_count": 32,
+        "season_episode_count": 32, "playlists": (ResourcePlaylist(id="list", title="剧集", can_expand=True),),
     })
     movie.row.resource = candidate
     assert await _submit(selection.model_copy(update={"episodes": (3,)})) is None
@@ -557,6 +559,7 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     request = movie.provider.acquire.await_args.args[0]
     assert delivered and request.resource.episodes == (2,) and not request.resource.episode_choices
     assert "season_episode_count" not in request.resource.model_dump()
+    assert not request.resource.playlists and movie.row.resource.playlists[0].can_expand
     assert movie.row.resource.season_episode_count == 32
     assert movie.row.resource.episodes == () and movie.row.resource.episode_choices == (2, 5)
     movie.row.resource = candidate.model_copy(update={"episode_choices": (), "episodes": (2,)})

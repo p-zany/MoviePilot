@@ -166,6 +166,9 @@ class ResourcePlaylist(_Contract):
     page_url: _DisplayUrl = Field(
         default=None, exclude_if=lambda value: value is None, description="公开列表页，地址不合规时省略",
     )
+    can_expand: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="可继续读取本列表的剧集候选，须经宿主复核",
+    )
 
 
 class Resource(_MediaSelection):
@@ -330,6 +333,8 @@ class ResourceSource(Protocol):
 
     可额外声明字符串属性 ``source_name`` 作为公开名称，宿主在注册时读取，缺省时使用来源标识。
     可选的异步方法 ``search_author(request, author_id)`` 只检索本次目标季中该发布作者的候选。
+    可选的异步方法 ``search_playlist(request, playlist_id, known_ids)`` 只补充指定列表中尚未收录的候选。
+    ``known_ids`` 为本次快照中该列表已有资源编号的元组。列表还有未读取的候选时在返回的列表上标记可继续。
     可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
     未实现时不参与订阅，手动检索不会因此触发自动获取。
     """

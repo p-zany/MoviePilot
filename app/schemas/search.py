@@ -13,22 +13,37 @@ from app.schemas.context import SubtitleInfo
 from app.schemas.context import TorrentInfo as TorrentInfo
 
 
-class SearchAuthorRequest(BaseModel):
+class _SearchResourceAnchor(BaseModel):
     """
-    本人最近搜索中的作者锚点。查询参数和来源能力由宿主恢复。
+    本人最近搜索中的剧集资源锚点。查询参数和来源能力由宿主恢复。
     """
 
     model_config = _ConfigDict(strict=True, extra="forbid", frozen=True)
 
     media_source: Literal["themoviedb"] = Field(description="当前支持的元数据来源")
-    media_type: Literal["电视剧"] = Field(description="仅允许展开剧集作者")
+    media_type: Literal["电视剧"] = Field(description="仅允许展开剧集候选")
     media_id: str = Field(pattern=r"^[1-9][0-9]{0,8}$", description="TMDb 剧集标识")
     season: int = Field(ge=0, description="锚点季号，特别篇为 0")
     source_id: str = Field(min_length=1, max_length=128, description="提供候选的来源标识")
     type_id: str = Field(min_length=1, max_length=128, description="候选资源类型")
     resource_id: str = Field(min_length=1, max_length=256, description="来源内的稳定资源编号")
-    author_id: str = Field(min_length=1, max_length=128, description="锚点视频的真实发布作者编号")
     registration_id: str = Field(min_length=1, max_length=128, description="搜索时宿主写入的来源注册批次")
+
+
+class SearchAuthorRequest(_SearchResourceAnchor):
+    """
+    在视频的真实发布频道内查询。
+    """
+
+    author_id: str = Field(min_length=1, max_length=128, description="锚点视频的真实发布作者编号")
+
+
+class SearchPlaylistRequest(_SearchResourceAnchor):
+    """
+    继续读取收录了该视频的指定播放列表。
+    """
+
+    playlist_id: str = Field(min_length=1, max_length=128, description="锚点视频所属的可继续读取的播放列表编号")
 
 
 class SearchSourcePage(BaseModel):

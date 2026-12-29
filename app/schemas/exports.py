@@ -531,6 +531,7 @@ SCHEMA_EXPORTS = {
     'SearchDiagnosticWarning': ('app.schemas.search', 'SearchDiagnosticWarning'),
     'SearchDiagnostics': ('app.schemas.search', 'SearchDiagnostics'),
     'SearchLastContextData': ('app.schemas.search', 'SearchLastContextData'),
+    'SearchPlaylistRequest': ('app.schemas.search', 'SearchPlaylistRequest'),
     'SearchRecommendStatusData': ('app.schemas.search', 'SearchRecommendStatusData'),
     'SearchSourcePage': ('app.schemas.search', 'SearchSourcePage'),
     'ServarrFormatItem': ('app.schemas.servarr', 'ServarrFormatItem'),

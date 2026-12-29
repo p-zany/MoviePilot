@@ -856,24 +856,26 @@ def test_episode_search_requires_tv_season_and_positive_episode(permission_api, 
     search_endpoint.SearchChain.assert_not_called()
 
 
-def test_expand_author_requires_personal_search_permission_and_anchor_only(permission_api):
+@pytest.mark.parametrize("group", ["author", "playlist"])
+def test_expand_author_requires_personal_search_permission_and_anchor_only(permission_api, group):
     """
     展开权限与手动搜索相同，仅接受已认证账号的锚点，不接受网址、关键词、集号或指定用户。
     """
     client, user, _ = permission_api
     client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
     expand = AsyncMock(return_value=[])
-    search_endpoint.SearchChain.return_value.search_resource_author = expand
-    path = "/search/resource/author"
+    setattr(search_endpoint.SearchChain.return_value, f"search_resource_{group}", expand)
+    path = f"/search/resource/{group}"
     body = {
-        "source_id": "demo", "type_id": "demo.video", "resource_id": "first", "author_id": "channel",
+        "source_id": "demo", "type_id": "demo.video", "resource_id": "first", f"{group}_id": "group",
         "media_source": "themoviedb", "media_type": "电视剧", "media_id": "123", "season": 0, "registration_id": "batch",
     }
     user.permissions = {}
     assert client.post(path, json=body).status_code == 403
     user.permissions = {"search": True}
     for extra in ({"episode": 2}, {"user_id": 17}, {"author_url": "https://demo.example.org"}, {"keyword": "test"},
-                  {"season": True}, {"media_type": "电影"}, {"registration_id": ""}, {"author_id": ""}):
+                  {"season": True}, {"media_type": "电影"}, {"registration_id": ""}, {f"{group}_id": ""},
+                  {"known_ids": ["a"]}, {"author_id": "a", "playlist_id": "b"}, {f"{group}_id": "x" * 129}):
         assert client.post(path, json={**body, **extra}).status_code == 422
     expand.assert_not_awaited()
     response = client.post(path, json=body)

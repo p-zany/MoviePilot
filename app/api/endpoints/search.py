@@ -30,6 +30,7 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.search import SearchAuthorRequest as _SchemaSearchAuthorRequest
 from app.schemas.search import SearchLastContextData as _SchemaSearchLastContextData
+from app.schemas.search import SearchPlaylistRequest as _SchemaSearchPlaylistRequest
 from app.schemas.search import SearchRecommendStatusData as _SchemaSearchRecommendStatusData
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import MediaSource, MediaType
@@ -498,6 +499,25 @@ async def search_resource_author(
     items = await SearchChain().search_resource_author(user_id, anchor) if user_id else None
     if items is None:
         return _SchemaResponse(success=False, message="未能展开作者资源，请重试或重新搜索")
+    return _SchemaResponse(success=True, data=items)
+
+
+@router.post(
+    "/resource/playlist",
+    summary="继续读取最近剧集搜索中的播放列表",
+    response_model=List[_SchemaContext],
+)
+async def search_resource_playlist(
+    anchor: _SchemaSearchPlaylistRequest,
+    token: _SchemaTokenPayload = Depends(require_operation_token("search.torrents")),
+) -> Any:
+    """
+    只返回本人搜索中新增的列表成员。已收录的视频编号和查询目标由宿主恢复。
+    """
+    user_id = _search_user_id(token)
+    items = await SearchChain().search_resource_playlist(user_id, anchor) if user_id else None
+    if items is None:
+        return _SchemaResponse(success=False, message="未能加载播放列表，请重试或重新搜索")
     return _SchemaResponse(success=True, data=items)
 
 

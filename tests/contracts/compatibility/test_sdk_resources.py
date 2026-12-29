@@ -365,16 +365,19 @@ def test_resource_public_author_and_playlist_round_trip() -> None:
         **_CLIP, match_level="possible", match_warning="未知集号", season=0, episode_choices=(2, 4),
         season_episode_count=2,
         author_id="real", author_name="作者", source_order=0, author_url="https://video.example.org/channel/real",
-        playlists=[{"id": "public", "title": "收录", "page_url": safe},
+        playlists=[{"id": "public", "title": "收录", "page_url": safe, "can_expand": True},
                    {"id": "other", "title": "其他", "page_url": f"{safe}&token=private"}],
     )
     restored = Resource.model_validate_json(video.model_dump_json())
     assert restored == video and isinstance(restored.playlists[0], ResourcePlaylist)
     assert restored.playlists[0].page_url == safe and restored.playlists[1].page_url is None
+    assert restored.playlists[0].can_expand and not restored.can_expand
+    assert not restored.playlists[1].can_expand and "can_expand" not in restored.playlists[1].model_dump()
     assert restored.author_id == "real" and restored.episode_choices == (2, 4)
     for invalid in ({"author_id": " fake"}, {"source_order": -1}, {"match_level": "91%"},
                     {"episode_choices": (False,)}, {"episode_choices": (0,)}, {"view_only": "true"},
                     {"season_episode_count": True}, {"season_episode_count": "2"}, {"season_episode_count": 0},
+                    {"playlists": [{"id": "public", "title": "收录", "can_expand": 1}]},
                     {"playlists": [restored.playlists[0]] * 21}):
         with pytest.raises(ValidationError):
             Resource(**_CLIP, **invalid)
