@@ -776,7 +776,7 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
 
 def test_resource_download_requires_personal_admin_token_and_identity_only(permission_api, monkeypatch):
     """
-    固定凭据和渠道令牌不能代办，正文只允许电影或单集的身份字段，记录归属来自服务端。
+    固定凭据和渠道令牌不能代办，正文限电影或单集身份及可选的核对确认，归属来自服务端。
     """
     client, user, _ = permission_api
     user.notification_identity = "account-owner"
@@ -792,7 +792,7 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
 
     async def acquire(selection, *, user_id):
         """
-        只将授权账号和身份传到获取链，不允许伪造账号标识。
+        校验账号和资源身份，确认标记不进入身份序列化。
         """
         assert user_id == user.id and get_download_owner() == user.notification_identity
         assert selection.model_dump(mode="json") == body
@@ -809,6 +809,7 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     client.app.dependency_overrides[verify_token] = lambda: payload
     for extra in (
         {"title": "fake"}, {"staging_dir": "/tmp"}, {"user_id": 1}, {"registration_id": "fake"},
+        {"match_warning": "假提示"}, {"confirm_match": True},
         {"source_name": "资料馆"}, {"page_url": "https://video.example.org"}, {"thumbnail_url": "https://img.example.org"},
         {"resource": body}, {"media_type": "电视剧"}, {"media_source": "douban"}, {"media_id": 123},
         {"season": 0}, {"episodes": []}, {"season": None}, {"media_type": "电视剧", "season": 1},
@@ -828,3 +829,24 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     body.update(media_type="电视剧", season=0, episodes=[2])
     assert client.post(path, headers=headers, json=body).json()["data"]["download_id"] == "resource:demo"
     assert operation.await_count == 2 and get_download_owner() is None
+    for invalid in (False, 1, "true", None):
+        assert client.post(path, headers=headers, json={**body, "confirm_match": invalid}).status_code == 422
+    assert client.post(path, headers=headers, json={**body, "confirm_match": True}).status_code == 200
+    assert operation.await_count == 3 and operation.await_args.args[0].confirm_match
+
+
+@pytest.mark.parametrize("suffix", ["", "/stream"])
+def test_episode_search_requires_tv_season_and_positive_episode(permission_api, suffix):
+    """
+    普通和流式搜索在调度来源前共同拒绝无效单集范围，避免意外扩大搜索范围。
+    """
+    client, user, _ = permission_api
+    user.permissions = {"search": True}
+    client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
+    client.app.dependency_overrides[verify_resource_token] = lambda: TokenPayload(sub=user.id, purpose="resource")
+    base = {"media_source": "themoviedb", "mtype": "tv", "season": "0", "episode": "2"}
+    for invalid in ({"episode": "0"}, {"episode": "-1"}, {"episode": "1.5"}, {"episode": "a"},
+                    {"season": ""}, {"season": "-1"}, {"season": "a"}, {"mtype": "movie"}, {"mtype": ""}):
+        response = client.get("/search/media/7" + suffix, params={**base, **invalid})
+        assert response.status_code in (400, 422)
+    search_endpoint.SearchChain.assert_not_called()

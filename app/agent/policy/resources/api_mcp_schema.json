@@ -12319,6 +12319,19 @@
               "description": "旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。",
               "title": "Count"
             },
+            "episode": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "指定电视剧季内集号，须同时提供季号",
+              "title": "Episode"
+            },
             "include_candidates": {
               "default": false,
               "description": "是否包含待人工复核的未确认音乐资源和相关专辑，默认 false；候选没有目标媒体身份，不能自动下载。",

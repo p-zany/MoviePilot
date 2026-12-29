@@ -399,6 +399,7 @@ class SearchChain(ChainBase):
         cache_local: bool = False,
         music_type: Optional[str] = None,
         include_candidates: bool = False,
+        episode: Optional[int] = None,
     ) -> list[Context]:
         """
         通过稳定 Facade 执行异步精确媒体搜索。
@@ -410,6 +411,7 @@ class SearchChain(ChainBase):
             mtype=mtype,
             area=area,
             season=season,
+            episode=episode,
             sites=sites,
             cache_local=cache_local,
             music_type=music_type,
@@ -474,6 +476,7 @@ class SearchChain(ChainBase):
         cache_local: bool = False,
         music_type: Optional[str] = None,
         include_candidates: bool = False,
+        episode: Optional[int] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """
         通过稳定 Facade 流式执行精确媒体搜索。
@@ -485,6 +488,7 @@ class SearchChain(ChainBase):
             mtype=mtype,
             area=area,
             season=season,
+            episode=episode,
             sites=sites,
             cache_local=cache_local,
             music_type=music_type,

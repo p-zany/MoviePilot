@@ -493,10 +493,12 @@ async def test_invalid_source_is_rejected(manual_owner):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("season,expected", [(None, [0, 1, 2]), (0, [0]), (1, [1]), (2, [2])])
-async def test_media_page_keeps_original_season_filter(manual_owner, monkeypatch, season, expected):
+@pytest.mark.parametrize("season,episode,expected", [
+    (None, None, [0, 1, 2]), (0, None, [0]), (1, None, [1]), (2, None, [2]), (0, 1, [0]), (1, 2, []),
+])
+async def test_media_page_keeps_original_season_filter(manual_owner, monkeypatch, season, episode, expected):
     """
-    手动精确搜索复用原季范围；过滤后的条数不改变原始页事实。
+    手动精确搜索复用原季集范围，过滤后的条数不改变原始页事实。
     """
     from unittest.mock import AsyncMock
 
@@ -518,7 +520,7 @@ async def test_media_page_keeps_original_season_filter(manual_owner, monkeypatch
                 for number in range(3)]
     monkeypatch.setattr(owner, "search_site_torrents", request)
     params = {"media_source": MediaSource.TMDB, "media_id": "1", "mtype": MediaType.TV, "sites": [1],
-              "season": season}
+              "season": season, "episode": episode}
     result = await events(SearchManualOwner.events(owner, params=params))
     assert sorted(item["meta_info"]["begin_season"] for item in result[-2]["items"]) == expected
     assert site_facts(result)[0]["can_continue"]
@@ -800,7 +802,8 @@ def resource_search(manual_owner, monkeypatch):
                 page_url=f"https://video.example.org/watch?id={key}",
                 thumbnail_url=f"https://cdn.example.org/{key}.jpg" if key == "first" else None,
                 media_source=request.media_source, media_id=request.media_id, media_type=request.media_type,
-                season=request.season, episodes=(1, 2) if request.season is not None else (),
+                season=request.season, episodes=request.episodes or ((1, 2) if request.season is not None else ()),
+                match_warning="季号待核对" if request.episodes and key == "first" else None,
             )
             for key in ("first", "second", "first")
         ]
@@ -867,7 +870,8 @@ async def test_mixed_page_preserves_pt_order_and_keeps_resource_versions(resourc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["page", "list", "stream"])
-async def test_exact_resource_only_result_round_trips_special_season(resource_search, monkeypatch, mode):
+@pytest.mark.parametrize("episode", [None, 2])
+async def test_exact_resource_only_result_round_trips_special_season(resource_search, monkeypatch, mode, episode):
     """
     三种精确搜索都传递特别篇身份，纯在线结果经用户 JSON 快照还原后保留非空集号。
     """
@@ -887,22 +891,27 @@ async def test_exact_resource_only_result_round_trips_special_season(resource_se
     monkeypatch.setattr(owner, "async_save_last_search_params", AsyncMock())
     monkeypatch.setattr(owner, "cancel_ai_recommend", Mock())
     monkeypatch.setattr(endpoint, "SearchChain", lambda: owner)
-    params = {"media_source": MediaSource.TMDB, "media_id": "7", "mtype": MediaType.TV, "season": 0}
-    if mode == "page":
-        result = await events(owner.search_page_events(params={**params, "user_id": 17}))
+    params = {"media_source": MediaSource.TMDB, "media_id": "7", "mtype": "tv", "season": "0",
+              "episode": episode, "_": TokenPayload(sub=17)}
+    if mode in {"page", "stream"}:
+        async def stream_events(_request, source):
+            """
+            直接消费源事件，保留本次发布的完整上下文，隔离网络传输分包。
+            """
+            async for event in source:
+                yield event
+
+        monkeypatch.setattr(endpoint, "_stream_search_events", stream_events)
+        response = await endpoint.search_by_id_stream(request=None, manual_paging=mode == "page", **params)
+        result = await events(response.body_iterator)
         items = result[-2]["items"]
-        assert result[-1]["diagnostics"]["stage_counts"] == {"candidates": 2, "retained": 2}
-    elif mode == "stream":
-        result = await events(endpoint._iter_user_search_events(
-            owner.async_search_by_id_stream(**params, cache_local=True), 17, params=params,
-        ))
-        items = result[-1]["items"]
-        assert result[-2]["items"] == items
-        assert result[-1]["candidate_items"] == result[-1]["total_items"] == 2
+        if mode == "page":
+            assert result[-1]["diagnostics"]["stage_counts"] == {"candidates": 2, "retained": 2}
+        else:
+            assert result[-1]["items"] == items
+            assert result[-1]["candidate_items"] == result[-1]["total_items"] == 2
     else:
-        response = await endpoint.search_by_id(
-            media_source=MediaSource.TMDB, media_id="7", mtype="tv", season="0", _=TokenPayload(sub=17),
-        )
+        response = await endpoint.search_by_id(**params)
         assert response.success
         items = response.data
     assert [item["resource"]["resource_id"] for item in items] == ["first", "second"]
@@ -910,11 +919,18 @@ async def test_exact_resource_only_result_round_trips_special_season(resource_se
     search.assert_awaited_once()
     request = search.await_args.args[0]
     assert (request.media_id, request.season) == ("7", 0)
-    assert items[0]["resource"]["episodes"] == [1, 2]
+    expected = (2,) if episode else (1, 2)
+    assert request.episodes == ((2,) if episode else ())
+    assert items[0]["resource"]["episodes"] == list(expected)
+    assert items[0]["resource"].get("match_warning") == ("季号待核对" if episode else None)
+    assert "match_warning" not in items[1]["resource"]
+    if mode != "page":
+        assert owner.async_save_last_search_params.await_args.kwargs.get("episode") == episode
     assert await owner.async_last_search_results() == []
     restored = (await endpoint.search_latest_context(TokenPayload(sub=17))).data
     assert isinstance(restored, SearchLastContextData)
-    assert restored.results[0].resource.episodes == (1, 2)
+    assert restored.params["episode"] == ("2" if episode else "")
+    assert restored.results[0].resource.episodes == expected
     assert restored.results[0].resource.season == 0
     for item, cached in zip(items, restored.results, strict=True):
         resource = item["resource"]
@@ -983,3 +999,26 @@ async def test_mixed_title_stream_publishes_same_identities_in_append_and_done(r
     ]
     assert appended == remaining[-1]["items"]
     search.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, codes", [
+    (None, set()), (TimeoutError("private"), {"provider_timeout"}),
+    (RuntimeError("private"), {"provider_error"}),
+])
+async def test_resource_page_distinguishes_empty_from_failure(resource_search, monkeypatch, error, codes):
+    """
+    插件未返回可用候选时区分正常空结果、超时和失败，不能泄露异常内容。
+    """
+    owner, search = resource_search
+    monkeypatch.setattr(owner, "_sync_indexers", lambda *_args, **_kwargs: [])
+    search.side_effect = error
+    search.return_value = []
+    page = await events(owner.search_page_events(params={"keyword": "Show", "user_id": 17}))
+    diagnostics = page[-1]["diagnostics"]
+    plugin, = diagnostics["searched_sites"]
+    assert plugin["site_id"] is None and plugin["attempted"] and plugin["raw_count"] == 0
+    assert plugin["outcome"] == ("error" if error else "empty")
+    assert {warning["code"] for warning in diagnostics["warnings"]} == codes
+    assert "private" not in str(diagnostics)
+    assert (await owner.async_last_search_context(17)).diagnostics.model_dump(mode="json") == diagnostics

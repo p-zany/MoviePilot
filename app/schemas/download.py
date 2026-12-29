@@ -211,7 +211,7 @@ class DownloadDirectory(BaseModel):
 
 class ResourceDownloadRequest(BaseModel):
     """
-    选择本人最近一次详情搜索中的一部电影或电视剧单集。只允许回传身份，不接受路径或展示数据。
+    选择本人最近一次详情搜索中的一部电影或电视剧单集。仅回传身份和必要的核对确认。
     """
 
     model_config = _ConfigDict(strict=True, extra="forbid", frozen=True)
@@ -230,16 +230,22 @@ class ResourceDownloadRequest(BaseModel):
         description="电视剧仅允许指定一个正整数集号，电影省略此字段",
     )
 
+    confirm_match: bool = Field(
+        default=False, exclude=True, description="仅对有匹配疑点的单集显式传 true，不参与资源身份和交付编号",
+    )
+
     @_model_validator(mode="after")
     def _check_episode(self) -> "ResourceDownloadRequest":
         """
         电影保留原有六项身份，电视剧只允许逐集提交。
         """
         if self.media_type == "电影":
-            if self.model_fields_set & {"season", "episodes"}:
+            if self.model_fields_set & {"season", "episodes", "confirm_match"}:
                 raise ValueError("电影不能指定季集")
         elif self.season is None or len(self.episodes) != 1:
             raise ValueError("电视剧须指定季号和一个集号")
+        elif "confirm_match" in self.model_fields_set and not self.confirm_match:
+            raise ValueError("仅在核对后传入确认标记")
         return self
 
 

@@ -38,6 +38,7 @@ def _build_id_search_params(
     sites: Optional[List[int]],
     music_type: Optional[str],
     include_candidates: bool = False,
+    episode: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     构造同步、异步和流式 ID 搜索共享的识别与缓存参数。
@@ -54,6 +55,8 @@ def _build_id_search_params(
         "season": season,
         "sites": sites,
     }
+    if episode is not None:
+        cache_params["episode"] = episode
     if include_candidates:
         cache_params["include_candidates"] = True
     return recognition_params, cache_params
@@ -62,16 +65,17 @@ def _build_id_search_params(
 def _build_missing_media_map(
     mediainfo: MediaInfo,
     season: Optional[int],
+    episode: Optional[int] = None,
 ) -> Optional[Dict[str, Dict[int, NotExistMediaInfo]]]:
     """
-    将指定季转换为统一的缺集搜索映射。
+    将指定季或单集转换为统一的缺集搜索映射。
     """
     if season is None:
         return None
     resolved_source, resolved_id = resolve_media_identity(media=mediainfo)
     return {
         build_media_key(resolved_source, resolved_id): {
-            season: NotExistMediaInfo(episodes=[])
+            season: NotExistMediaInfo(episodes=[episode] if episode is not None else [])
         }
     }
 
@@ -172,7 +176,7 @@ def _id_search_resolution(
                 "mediainfo": mediainfo,
                 "sites": sites,
                 "area": area,
-                "no_exists": _build_missing_media_map(mediainfo, season),
+                "no_exists": _build_missing_media_map(mediainfo, season, cache_params.get("episode")),
                 **({"include_candidates": True} if isinstance(mediainfo, MusicInfo)
                    and cache_params.get("include_candidates") else {}),
             }
@@ -247,6 +251,7 @@ class SearchMediaOwner(_SearchOwnerBase):
         cache_local: bool = False,
         music_type: Optional[str] = None,
         include_candidates: bool = False,
+        episode: Optional[int] = None,
     ) -> List[Context]:
         """
         根据数据源媒体 ID 搜索资源，精确匹配，不过滤本地存在的资源
@@ -256,6 +261,7 @@ class SearchMediaOwner(_SearchOwnerBase):
         :param mtype: 媒体，电影 or 电视剧
         :param area: 搜索范围，title or imdbid
         :param season: 季数
+        :param episode: 仅检索该季的指定集号
         :param sites: 站点ID列表
         :param cache_local: 是否缓存到本地
         """
@@ -265,6 +271,7 @@ class SearchMediaOwner(_SearchOwnerBase):
             mtype=mtype,
             area=area,
             season=season,
+            episode=episode,
             sites=sites,
             music_type=music_type,
             include_candidates=include_candidates,
@@ -298,6 +305,7 @@ class SearchMediaOwner(_SearchOwnerBase):
         cache_local: bool = False,
         music_type: Optional[str] = None,
         include_candidates: bool = False,
+        episode: Optional[int] = None,
     ) -> List[Context]:
         """
         根据数据源媒体 ID 异步搜索资源，精确匹配，不过滤本地存在的资源
@@ -307,6 +315,7 @@ class SearchMediaOwner(_SearchOwnerBase):
         :param mtype: 媒体，电影 or 电视剧
         :param area: 搜索范围，title or imdbid
         :param season: 季数
+        :param episode: 仅检索该季的指定集号
         :param sites: 站点ID列表
         :param cache_local: 是否缓存到本地
         """
@@ -316,6 +325,7 @@ class SearchMediaOwner(_SearchOwnerBase):
             mtype=mtype,
             area=area,
             season=season,
+            episode=episode,
             sites=sites,
             music_type=music_type,
             include_candidates=include_candidates,
@@ -349,6 +359,7 @@ class SearchMediaOwner(_SearchOwnerBase):
         cache_local: bool = False,
         music_type: Optional[str] = None,
         include_candidates: bool = False,
+        episode: Optional[int] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """
         根据数据源媒体 ID 渐进式搜索资源，先返回站点原始候选，再返回过滤匹配后的最终结果
@@ -359,6 +370,7 @@ class SearchMediaOwner(_SearchOwnerBase):
             mtype=mtype,
             area=area,
             season=season,
+            episode=episode,
             sites=sites,
             music_type=music_type,
             include_candidates=include_candidates,
@@ -373,7 +385,7 @@ class SearchMediaOwner(_SearchOwnerBase):
             yield {"type": "error", "success": False, "message": "媒体信息识别失败"}
             return
 
-        no_exists = _build_missing_media_map(mediainfo, season)
+        no_exists = _build_missing_media_map(mediainfo, season, episode)
 
         contexts: List[Context] = []
         candidate_params: Dict[str, Any] = {"include_candidates": True} if include_candidates else {}

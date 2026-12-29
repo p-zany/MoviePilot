@@ -5,10 +5,10 @@
 import asyncio
 import json
 import time
-from typing import Any, AsyncGenerator, AsyncIterator, Coroutine, Iterator, List, Optional, cast
+from typing import Annotated, Any, AsyncGenerator, AsyncIterator, Coroutine, Iterator, List, Optional, cast
 from uuid import uuid4
 
-from fastapi import Body, Depends, HTTPException, Request
+from fastapi import Body, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from app.api.dependencies.auth import require_operation_token
@@ -120,6 +120,21 @@ def _resolve_media_season(
     合并显式季号与识别结果，显式值优先且季 0 属于有效业务值。
     """
     return explicit_season if explicit_season is not None else recognized_season
+
+
+def _resource_search_season(
+    media_type: Optional[MediaType], season: Optional[str], episode: Optional[int],
+) -> Optional[int]:
+    """
+    单集搜索须明确电视剧和季号，包括第零季。流式响应开始前即拒绝无效范围。
+    """
+    try:
+        number = int(season) if season else None
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="季号必须是整数") from error
+    if episode is not None and (media_type != MediaType.TV or number is None or number < 0):
+        raise HTTPException(status_code=400, detail="单集搜索须指定电视剧、非负季号和正整数集号")
+    return number
 
 
 async def _resolve_media_search_params(
@@ -485,6 +500,7 @@ async def search_by_id_stream(
     mtype: Optional[str] = None,
     area: Optional[str] = "title",
     season: Optional[str] = None,
+    episode: Annotated[Optional[int], Query(ge=1, description="指定电视剧季内集号，须同时提供季号")] = None,
     sites: Optional[str] = None,
     music_type: Optional[str] = None,
     include_candidates: bool = False,
@@ -498,7 +514,7 @@ async def search_by_id_stream(
     """
 
     media_type = _parse_media_type(mtype)
-    media_season = int(season) if season else None
+    media_season = _resource_search_season(media_type, season, episode)
     site_list = _parse_site_list(sites)
 
     async def event_source() -> AsyncGenerator[dict[str, Any], None]:
@@ -516,9 +532,11 @@ async def search_by_id_stream(
             return
         if include_candidates:
             search_params["include_candidates"] = True
+        if episode is not None:
+            search_params["episode"] = episode
         if manual_paging and media_type != MediaType.MUSIC:
             async for event in SearchChain().search_page_events(params={
-                "media_source": media_source, "media_id": media_id, "mtype": media_type,
+                **search_params, "mtype": media_type,
                 "area": area, "season": media_season, "sites": site_list,
                 "page": page, "source": source,
                 "user_id": _search_user_id(_),
@@ -556,6 +574,7 @@ async def search_by_id(
     mtype: Optional[str] = None,
     area: Optional[str] = "title",
     season: Optional[str] = None,
+    episode: Annotated[Optional[int], Query(ge=1, description="指定电视剧季内集号，须同时提供季号")] = None,
     sites: Optional[str] = None,
     music_type: Optional[str] = None,
     include_candidates: bool = False,
@@ -567,7 +586,7 @@ async def search_by_id(
     根据媒体来源和原生 ID 精确搜索站点资源。
     """
     media_type = _parse_media_type(mtype)
-    media_season = int(season) if season else None
+    media_season = _resource_search_season(media_type, season, episode)
     search_params, message = await _resolve_media_search_params(
         media_source=media_source,
         media_id=media_id,
@@ -578,6 +597,8 @@ async def search_by_id(
         return _SchemaResponse(success=False, message=message)
     if include_candidates:
         search_params["include_candidates"] = True
+    if episode is not None:
+        search_params["episode"] = episode
     torrents = await SearchChain().async_search_by_id(
         **search_params,
         mtype=media_type,

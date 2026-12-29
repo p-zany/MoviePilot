@@ -55,10 +55,12 @@ def _candidate(selection: ResourceDownloadRequest, snapshot: SearchLastContextDa
         or (params.get("episode") not in ("", None) and tuple(map(str, selection.episodes)) != (str(params["episode"]),))
     ):
         return None
+    # 先按身份核对唯一性，再绑定这次请求的确认状态，不能靠确认标记挑选重复候选。
+    identity = selection.model_copy(update={"confirm_match": False})
     matches = [
         row for row in snapshot.results
         if isinstance(row, Context) and row.resource is not None
-        and resource_selection(row.resource) == selection
+        and resource_selection(row.resource) == identity
     ]
     if len(matches) != 1:
         return None
@@ -66,6 +68,8 @@ def _candidate(selection: ResourceDownloadRequest, snapshot: SearchLastContextDa
     media, resource = row.media_info, row.resource
     if (
         not resource or row.torrent_info
+        or bool(resource.match_warning) != selection.confirm_match
+        or (resource.match_warning and (not resource.can_download or len(selection.episodes) != 1))
         or row.resource_source != "search" or not row.media_info_is_target or not isinstance(media, MediaInfo)
         or media.media_source != selection.media_source or media.media_id != selection.media_id
         or media.type != selection.media_type or media.episode_group
@@ -254,7 +258,7 @@ async def _acquire(
         return None
     # 手动和订阅共用同一交付边界，来源展示信息不能作为获取参数。
     resource = source.types[candidate.type_id].validate_resource(candidate).model_copy(
-        update={"source_name": None, "page_url": None, "thumbnail_url": None},
+        update={"source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None},
     )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()
     try:
@@ -301,7 +305,7 @@ async def acquire_subscription_resource(
     :return: 核实落盘和历史后的下载编号，拒绝、失败或失效时返回空
     """
     selection = resource_selection(candidate)
-    if not selection or not candidate.can_download or not get_download_owner():
+    if not selection or candidate.match_warning or not candidate.can_download or not get_download_owner():
         return None
 
     async def resolve() -> tuple[ResourceRegistry, Optional[Resource]]:

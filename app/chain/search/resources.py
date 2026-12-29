@@ -161,6 +161,12 @@ def _matches(request: SearchRequest, candidate: Resource) -> bool:
         return False
     if request.season is not None and request.season != candidate.season:
         return False
+    if candidate.match_warning:
+        if request.media_type != MediaType.TV.value or len(candidate.episodes) > 1:
+            return False
+        if not candidate.episodes:
+            # 来源没有提议单集身份时，只能查看，不根据本次请求补齐集号。
+            return True
     return not request.episodes or (len(candidate.episodes) == 1 and candidate.episodes[0] in request.episodes)
 
 
@@ -239,10 +245,12 @@ async def _search_source(
                 else:
                     items = await source.source.search(request)
                 # 插件可能捕获取消后自行返回；逾期或已卸载的实例不再执行其属性校验器。
-                if deadline.expired() or not registry.is_current(source):
+                if deadline.expired():
+                    raise TimeoutError
+                if not registry.is_current(source):
                     return []
                 if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-                    return []
+                    raise ValueError("来源未返回候选序列")
                 candidates = [candidate for item in items if (candidate := _validate(source, request, item))]
                 available = _downloadable_types(registry, source, request, candidates)
                 # 始终覆盖插件自报的注册批次和下载能力。最终合并前还要复查注册是否仍有效。
@@ -259,29 +267,32 @@ async def _search_source(
     # 单个来源超时或失败不取消其它来源，调用方的取消仍向上传播。
     except Exception as error:  # noqa: BLE001
         logger.warning(f"资源来源 {source.source_id} 检索失败：{type(error).__name__}")
-        return []
+        raise
 
 
 async def search_resources(
     media: MediaInfo, *, season: Optional[int] = None, raw_title: bool = False,
-    registry: Optional[ResourceRegistry] = None,
+    registry: Optional[ResourceRegistry] = None, episodes: tuple[int, ...] = (),
+    outcomes: Optional[set[str]] = None,
 ) -> list[Resource]:
     """
     并发查询已启用的资源来源，按注册顺序和来源内排序合并，不参与订阅。
 
     :param media: 宿主本次识别结果或关键词
     :param season: 用户选择的季号，零表示特别篇
+    :param episodes: 已指定的季内集号，空元组表示未指定
     :param raw_title: 是否为未绑定媒体身份的关键词检索
     :param registry: 当前处理链注入的资源注册表
+    :param outcomes: 可选的本页调用结果集合，仅记录成功、超时或失败
     :return: 按类型、来源、来源内编号和季集去重的有效资源
     """
     if registry is None or current_activity_run() is not None:
         return []
     try:
-        request = _request(media, season, raw_title)
+        request = _request(media, season, raw_title, episodes)
     except ValueError:
         return []
-    return await _search(registry, request, subscription=False) if request else []
+    return await _search(registry, request, subscription=False, outcomes=outcomes) if request else []
 
 
 async def search_subscription_resources(
@@ -308,11 +319,11 @@ async def search_subscription_resources(
     if not request or request.media_source != MediaSource.TMDB.value:
         return []
     items = await _search(registry, request, subscription=True)
-    return [item for item in items if item.can_download]
+    return [item for item in items if item.can_download and not item.match_warning]
 
 
 async def _search(
-    registry: ResourceRegistry, request: SearchRequest, *, subscription: bool,
+    registry: ResourceRegistry, request: SearchRequest, *, subscription: bool, outcomes: Optional[set[str]] = None,
 ) -> list[Resource]:
     """
     手动与订阅共用并发上限、注册快照和候选校验，按版本和季集身份去重。
@@ -328,8 +339,14 @@ async def _search(
     unique: dict[tuple[str, str, str, Optional[int], tuple[int, ...]], Resource] = {}
     for source, batch in zip(sources, batches, strict=True):
         # 快源返回后，其它来源可能仍在等待，此时也可能发生重载。
-        if isinstance(batch, BaseException) or not registry.is_current(source):
+        if not registry.is_current(source):
             continue
+        if isinstance(batch, BaseException):
+            if outcomes is not None:
+                outcomes.add("timeout" if isinstance(batch, TimeoutError) else "error")
+            continue
+        if outcomes is not None:
+            outcomes.add("success")
         for item in batch:
             unique.setdefault((item.type_id, item.source_id, item.resource_id, item.season, item.episodes), item)
     return list(unique.values())

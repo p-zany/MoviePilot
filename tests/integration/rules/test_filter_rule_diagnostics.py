@@ -104,6 +104,7 @@ def test_terminal_page_diagnostics_contains_rule_configuration_warning(monkeypat
     page.torrents = [TorrentInfo(title="Show S01E01 1080p")]
     page.counts = Counter()
     page.observations = []
+    page.resource_outcomes = set()
     diagnostics = page.diagnostics([]).model_dump(mode="json")
     assert diagnostics["warnings"] == [{
         "code": "rule_id_invalid", "rule_group": "国产剧", "rule_ids": [" Pre Candidate"],

@@ -80,6 +80,7 @@ class _SearchOutcome:
     :param recognition_failed: 是否因目标媒体识别失败而提前结束
     :param media: 本轮识别与补全后的目标，供扩展来源复用同一身份
     :param season: 本次限定的单季，0 表示特别篇
+    :param episodes: 本次限定的季内集号，未指定时为空
     """
 
     contexts: List[Context]
@@ -88,6 +89,7 @@ class _SearchOutcome:
     recognition_failed: bool = False
     media: Optional[MediaInfo | MusicInfo] = None
     season: Optional[int] = None
+    episodes: tuple[int, ...] = ()
 
 
 def _has_subscription_budget(owner: _SearchOwnerBase) -> bool:
@@ -120,7 +122,8 @@ def project_search_torrents(
 
 async def merge_search_resources(
     owner: _SearchOwnerBase, contexts: list[Context], media: Optional[MediaInfo | MusicInfo],
-    *, sites: Optional[list[int]], season: Optional[int] = None, raw_title: bool = False, first_page: bool = True,
+    *, sites: Optional[list[int]], season: Optional[int] = None, episodes: tuple[int, ...] = (),
+    raw_title: bool = False, first_page: bool = True, outcomes: Optional[set[str]] = None,
 ) -> int:
     """
     在站点筛选和别名回退结束后，给种子附加统一身份，并按声明顺序追加其他来源。
@@ -130,8 +133,10 @@ async def merge_search_resources(
     :param media: 已补全的目标或仅携带用户关键词的临时媒体
     :param sites: 显式选择站点时只投影原有结果
     :param season: 目标季号，未指定时沿用媒体绑定的季号
+    :param episodes: 与站点匹配共用的季内集号
     :param raw_title: 关键词查询不绑定媒体身份
     :param first_page: 只在初次请求检索无分页能力的扩展来源
+    :param outcomes: 按需汇总本次扩展来源的调用结果，供分页诊断使用
     :return: 新增的候选数，不含原有种子
     """
     if not isinstance(media, MediaInfo) or not project_search_torrents(owner, contexts, media.type):
@@ -140,7 +145,7 @@ async def merge_search_resources(
         return 0
     resources = await search_resources(
         media, registry=owner.pluginmanager.resource_registry, raw_title=raw_title,
-        season=season if season is not None else media.season,
+        season=season if season is not None else media.season, episodes=episodes, outcomes=outcomes,
     )
     contexts.extend(
         Context(
@@ -229,9 +234,10 @@ def _search_resolution(owner: _SearchOwnerBase, plan: MediaSearchPlan) -> Genera
             break
     if not parsed:
         contexts = yield _SearchStep("parse", _result_params(plan, mediainfo, torrents, season_episodes, counts))
+    season, episodes = next(iter(season_episodes.items())) if season_episodes and len(season_episodes) == 1 else (None, [])
     return _SearchOutcome(
         contexts, candidate_count=len(torrents), counts=dict(counts), media=mediainfo,
-        season=next(iter(season_episodes)) if season_episodes and len(season_episodes) == 1 else None,
+        season=season, episodes=tuple(episodes),
     )
 
 
@@ -316,7 +322,8 @@ class SearchExecutionOwner:
                 outcome = cast(_SearchOutcome, completed.value)
                 if not plan.candidate_filter and not plan.filter_params:
                     added = await merge_search_resources(
-                        owner, outcome.contexts, outcome.media, sites=plan.sites, season=outcome.season,
+                        owner, outcome.contexts, outcome.media, sites=plan.sites,
+                        season=outcome.season, episodes=outcome.episodes,
                     )
                     outcome = replace(outcome, candidate_count=outcome.candidate_count + added)
                 for event in SearchExecutionOwner._completion_events(outcome, streaming):

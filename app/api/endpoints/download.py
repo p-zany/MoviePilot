@@ -474,7 +474,7 @@ async def download_resource(
     """
     仅允许本人登录的网页管理员提交电影或单集候选。
 
-    :param selection: 由资源身份、媒体身份和可选季集组成的选择
+    :param selection: 资源与媒体身份、可选季集，以及存在匹配疑点时的人工确认
     :param current_user: 宿主按当前账号状态核实的管理员
     :return: 核实交付后返回可关联下载历史的编号，失败不返回文件或插件异常
     """

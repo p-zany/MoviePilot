@@ -466,3 +466,29 @@ async def test_subscription_only_uses_opted_in_source_and_known_provider() -> No
     assert not await resources.search_subscription_resources(_movie(), registry=registry, season=None, episodes=())
     assert not await resources.search_subscription_resources(_movie(), registry=registry, season=1, episodes=(1,))
     assert source.search_subscription.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_single_episode_search_keeps_only_target_or_readonly_warning() -> None:
+    """
+    人工确认和明确单集共用目标约束，缺失集号的疑点只能查看，订阅跳过所有疑点。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    episode = _video().model_copy(update={"media_type": "电视剧", "season": 0, "episodes": (2,)})
+    uncertain = episode.model_copy(update={"resource_id": "uncertain", "match_warning": "季号待核对"})
+    items = [
+        episode, uncertain, uncertain.model_copy(update={"episodes": ()}),
+        uncertain.model_copy(update={"episodes": (1,)}), uncertain.model_copy(update={"episodes": (1, 2)}),
+        uncertain.model_copy(update={"season": 1}),
+        uncertain.model_copy(update={"resource_id": "unsafe", "match_warning": "token=private"}),
+    ]
+    source = _source("first", *items)
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    exact, review, readonly = await resources.search_resources(media, season=0, episodes=(2,), registry=registry)
+    assert exact.can_download and not exact.match_warning
+    assert review.can_download and review.match_warning and review.episodes == (2,)
+    assert not readonly.can_download and not readonly.episodes and readonly.match_warning
+    source.search_subscription = AsyncMock(return_value=items)
+    assert await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry) == [exact]

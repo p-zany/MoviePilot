@@ -167,6 +167,10 @@ class Resource(_MediaSelection):
     source_id: _Identifier = Field(..., description="提供此候选的搜索源标识")
     resource_id: _Text = Field(..., description="来源内稳定的资源标识，与媒体编号及任务编号独立")
     title: _Text = Field(..., description="来源提供的资源标题")
+    match_warning: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None,
+        description="单集匹配需人工核对的具体疑点，未指定集号时仅供查看，订阅不得提交",
+    )
     source_name: Optional[_SourceName] = Field(
         default=None, exclude_if=lambda value: value is None,
         description="宿主写入的注册来源名称，未声明时使用来源标识，仅供展示",

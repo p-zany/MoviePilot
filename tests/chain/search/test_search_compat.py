@@ -79,6 +79,7 @@ EXPECTED_SIGNATURES = {
         ("cache_local", False),
         ("music_type", None),
         ("include_candidates", False),
+        ("episode", None),
     ),
     "search_by_title": (
         ("self", REQUIRED),
@@ -113,6 +114,7 @@ EXPECTED_SIGNATURES = {
         ("cache_local", False),
         ("music_type", None),
         ("include_candidates", False),
+        ("episode", None),
     ),
     "async_search_by_title": (
         ("self", REQUIRED),

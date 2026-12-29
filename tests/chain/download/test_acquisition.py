@@ -465,3 +465,37 @@ async def test_subscription_reload_during_owner_check_discards_candidate(movie) 
     )
     movie.provider.acquire.assert_not_awaited()
     movie.provider.finalize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_episode_requires_current_confirmation_and_keeps_identity(movie):
+    """
+    核对标记仅对当前快照中的可交付单集有效，不得替用户指定集号或影响请求编号。
+    """
+    selection = ResourceDownloadRequest.model_validate({
+        **_SELECTION.model_dump(), "media_type": "电视剧", "season": 0, "episodes": [2],
+    })
+    confirmed = ResourceDownloadRequest(**selection.model_dump(), confirm_match=True)
+    movie.snapshot.params.update(type="电视剧", season="0", episode="2")
+    movie.row.media_info.type = "电视剧"
+    candidate = movie.row.resource.model_copy(update={
+        **selection.model_dump(), "can_download": True, "match_warning": "季号待核对",
+    })
+    movie.capabilities.sources[0].search_subscription = AsyncMock()
+    assert await acquisition.acquire_subscription_resource(
+        candidate, registry=movie.registry, is_current=lambda: True,
+    ) is None
+    for update in ({"episodes": ()}, {"episodes": (1,)}, {"can_download": False}, {"match_warning": None}):
+        movie.row.resource = candidate.model_copy(update=update)
+        assert await _submit(confirmed) is None
+    movie.row.resource = candidate
+    assert await _submit(selection) is None
+    assert await _submit(confirmed.model_copy(update={"episodes": (1,)})) is None
+    movie.provider.acquire.assert_not_awaited()
+    delivered = await _submit(confirmed)
+    assert delivered and confirmed.model_dump_json() == selection.model_dump_json()
+    request = movie.provider.acquire.await_args.args[0]
+    assert "match_warning" not in request.resource.model_dump()
+    movie.row.resource = candidate.model_copy(update={"match_warning": None})
+    assert await _submit(confirmed) is None
+    assert await _submit(selection) == delivered

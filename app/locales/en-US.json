@@ -398,6 +398,8 @@
     "无权删除该订阅": "You do not have permission to delete this subscription",
     "无效的订阅状态": "Invalid subscription status",
     "不支持的通知类型": "Unsupported notification type",
+    "季号必须是整数": "Season number must be an integer.",
+    "单集搜索须指定电视剧、非负季号和正整数集号": "To search for an episode, select a TV series and enter a nonnegative season number and a positive episode number.",
     "不支持的媒体类型": "Unsupported media type",
     "请求参数不正确": "Request parameters are incorrect",
     "所有配置项更新成功": "All configuration items were updated successfully",

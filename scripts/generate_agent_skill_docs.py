@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "88"
+MOVIEPILOT_API_SKILL_VERSION = "89"
 DATABASE_OPERATION_SKILL_VERSION = "24"
 
 
@@ -430,6 +430,10 @@ _OPERATION_NOTES: dict[str, list[str]] = {
         "`path_params`. Never flatten it to the top level or place it inside `query`, "
         "otherwise the gateway rejects with `invalid_input`. The same rule applies to every "
         "`*`-marked path parameter across this document set (`media_type`, `site_id`, …).",
+        "",
+        "- For a single TV episode, pass `mtype=tv`, a nonnegative `season` (0 for specials), "
+        "and a positive integer `episode`. A torrent may cover a wider range. "
+        "Show `resource.match_warning` to the user and leave uncertain matches for manual review.",
         "",
         "#### Candidate Selection and Empty-Result Retries",
         "",

@@ -397,11 +397,18 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按原有站点规则处理。
 旧接口 `GET /api/v1/search/last` 与种子推荐共用站点结果缓存，不保存仅含扩展资源的候选。
 
+详情查询及其流式接口可指定 `mtype=tv&season=0&episode=2` 搜索特别篇第 2 集。
+`episode` 为正整数，必须同时指定电视剧和非负季号。省略集号可按剧或季浏览。
+站点继续按标题或 IMDb 编号搜索，结果按季集范围匹配，可能包含覆盖目标的多集包。
+最近搜索参数保留本次指定的季号和集号。
+
 - `resource.type_id`、`source_id` 和 `resource_id` 共同标识版本。同片不同版本可以共享媒体编号。剧集还要比较 `season`、`episodes`，其中季号 0 表示特别篇。
 - `title`、`duration_seconds`、`resolution` 和 `attributes` 用于展示。详情查询的候选还带有媒体身份。
 - 扩展候选的 `source_name` 是注册时保存的来源名称，缺省可显示 `source_id`。按 `source_id` 筛选，同名来源仍分开处理。
   `page_url` 和 `thumbnail_url` 分别指向公开原始页面和缩略图，两者均可缺省。只使用返回的[公开 HTTPS 链接](rfcs/0001-resource-providers.md#来源和候选的展示信息)。
   这三个字段都不随下载请求提交。普通、流式、分页和本人最近搜索上下文共用这一表示。
+- `resource.match_warning` 是来源提供的核对提示。带提示的 `season`、`episodes` 表示建议入库的目标，
+  应先核对原始页面。没有明确集号时只能查看，不能由客户端补填或改写目标。
 - 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示电影或单集的入库操作。
   字段缺省或为 `false` 时只展示候选。该提示反映检索时的能力，不能代替提交时的权限和来源核验。
 - 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
@@ -416,6 +423,9 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 | `type_id`、`source_id`、`resource_id` | 同一条非种子候选的资源类型、来源及版本编号 |
 | `media_source`、`media_type`、`media_id` | `themoviedb`、`电影` 或 `电视剧`、对应的 TMDb 编号 |
 | `season`、`episodes` | 电视剧的非负整数季号和仅含一个正整数的数组，如 `0` 与 `[2]` 表示特别篇第 2 集 |
+
+仅当单集候选带 `match_warning` 时，用户核对后还须提交 `"confirm_match": true`。
+普通候选省略此字段。服务端要求确认状态与最近快照一致，提示和确认字段不参与交付编号计算。
 
 不要提交路径、链接、下载器、资源属性、注册批次或自选的请求号。宿主从当前账号的快照复核身份和来源。搜索被替换、来源停用或重载后须重新搜索。旧的种子下载入口和权限不变。
 
@@ -433,6 +443,8 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 - `searched_sites` 提供实际调度来源的 `site_id`、`site_name`、`attempted`、`outcome`
   和 `raw_count`。状态为 `success`、`empty`、`error`、`cooldown` 或 `unknown`；
   未发请求的冷却标记为 `attempted=false`。别名请求和摘要补取的数量按站点累加。
+  扩展来源合并为 `site_id=null` 的插件项，`empty` 表示请求完成但没有可用候选。
+  局部失败仍保留其他来源的结果并标记 `error`，扩展来源超时另有 `provider_timeout` 警告。
 - `stage_counts` 包含候选数 `candidates` 和保留数 `retained`。`rejection_reasons`
   使用 `{code,count}`：`filter_params`、`filter_rules`、`title_missing`、`scope_mismatch`、
   `identity_mismatch`、`caller_filter`、`duplicate`。身份不符可能包含类型不符；

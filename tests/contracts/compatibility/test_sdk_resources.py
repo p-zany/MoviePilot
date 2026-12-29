@@ -272,6 +272,7 @@ def test_query_and_candidate_require_unambiguous_media_and_episodes(fields: dict
         {"title": " 示例"},
         {"duration_seconds": 0},
         {"source_name": 1}, {"page_url": False}, {"thumbnail_url": []},
+        {"match_warning": ""}, {"match_warning": "x" * 129}, {"match_warning": "a\nb"}, {"match_warning": 1},
         {"provider_id": "from-client"},
     ],
 )

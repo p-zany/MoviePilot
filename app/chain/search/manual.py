@@ -112,6 +112,7 @@ class _ManualPage:
         self.page_cache = Cache(ttl=RESTART_AFTER_SECONDS)
         self.counts: Counter[str] = Counter()
         self.observations: list["SearchDiagnosticSite"] = []
+        self.resource_outcomes: set[str] = set()
 
     def read(self, key: str, page: int) -> tuple[dict[str, Any], list[TorrentInfo], list["SearchDiagnosticSite"]]:
         """
@@ -192,10 +193,18 @@ class _ManualPage:
         warnings = [SearchDiagnosticWarning(code=rule.reason, rule_group=rule.name) for rule in rules if rule.reason]
         warnings.extend(helper.diagnose_rule_groups(media=media, group_names=group_names))
         sites: dict[Optional[int], SearchDiagnosticSite] = {}
-        warning_codes: set[str] = set()
-        for observation in self.observations:
-            if observation.outcome in {"error", "cooldown", "unknown"}:
-                warning_codes.add("provider_outcome_unknown" if observation.outcome == "unknown" else f"provider_{observation.outcome}")
+        warning_codes = {
+            "provider_outcome_unknown" if item.outcome == "unknown" else f"provider_{item.outcome}"
+            for item in self.observations if item.outcome in {"error", "cooldown", "unknown"}
+        }
+        observations = list(self.observations)
+        if self.resource_outcomes:
+            # 插件超时在站点摘要中归为失败，警告仍保留具体原因，避免同一超时重复提示。
+            failures = self.resource_outcomes & {"error", "timeout"}
+            warning_codes.update(f"provider_{reason}" for reason in failures)
+            status = "error" if failures else "success"
+            observations.append(_site_diagnostic("plugin", None, SiteSearchObservation(True, status), resource_count))
+        for observation in observations:
             if observation.site_id not in sites:
                 sites[observation.site_id] = observation.model_copy(deep=True)
                 continue
@@ -269,9 +278,10 @@ async def _prepare_page(owner: _SearchOwnerBase, params: dict[str, Any]) -> _Man
     if continuation := params.get("source"):
         site, keyword, search_id = decode_source(continuation)
         sites = [int(site)] if site.isdigit() else []
-    plan = MediaSearchPlan(media, keyword=keyword, sites=sites,
-                           area=params.get("area") or "title", rule_groups=rules,
-                           no_exists=None if raw_title else _build_missing_media_map(media, params.get("season")))
+    plan = MediaSearchPlan(
+        media, keyword=keyword, sites=sites, area=params.get("area") or "title", rule_groups=rules,
+        no_exists=None if raw_title else _build_missing_media_map(media, params.get("season"), params.get("episode")),
+    )
     return await _offload(_ManualPage, owner, plan, raw_title, search_id)
 
 
@@ -316,10 +326,9 @@ async def _page_events(manual: _ManualPage, params: dict[str, Any]) -> AsyncGene
         keys = manual.sources.add_keywords()
     added = await merge_search_resources(
         manual.owner, contexts, manual.media, sites=manual.plan.sites, season=params.get("season"),
-        raw_title=manual.raw_title, first_page=initial and page == 0,
+        episodes=(params["episode"],) if params.get("episode") is not None else (),
+        raw_title=manual.raw_title, first_page=initial and page == 0, outcomes=manual.resource_outcomes,
     )
-    if added:
-        manual.observations.append(_site_diagnostic("plugin", None, SiteSearchObservation(True, "success"), added))
     diagnostics = await _offload(manual.diagnostics, contexts, added)
     if initial:
         # 首页沿用原搜索的结果缓存与上次搜索参数；续页不覆盖它们，累计结果由客户端持有。
@@ -330,6 +339,8 @@ async def _page_events(manual: _ManualPage, params: dict[str, Any]) -> AsyncGene
             media_id=None if manual.raw_title else manual.media.media_id, mtype=manual.media.type,
             area=manual.plan.area, season=None if manual.raw_title else params.get("season"),
             sites=params.get("sites"), result_type="torrent")
+        if not manual.raw_title and params.get("episode") is not None:
+            cache_params["episode"] = params["episode"]
         manual.owner.save_last_search_params(**cache_params)
         if isinstance(params.get("user_id"), int):
             from app.schemas.search import SearchLastContextData
