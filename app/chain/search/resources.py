@@ -175,7 +175,9 @@ def _validate(source: RegisteredSource, request: SearchRequest, value: object) -
         if not declared:
             return None
         candidate = declared.validate_resource(value)
-        if _matches(request, candidate) and _is_public(candidate.model_dump(mode="json")):
+        # 只有两个经过资源契约校验的顶层地址可含网址。仍须递归检查扩展属性和其他展示值。
+        public = candidate.model_dump(mode="json", exclude={"page_url", "thumbnail_url", "source_name"})
+        if _matches(request, candidate) and _is_public(public):
             return candidate
     # 扩展属性的验证器和序列化器由插件提供，异常正文可能含原始资源。
     except Exception:  # noqa: BLE001
@@ -246,6 +248,7 @@ async def _search_source(
                 # 始终覆盖插件自报的注册批次和下载能力。最终合并前还要复查注册是否仍有效。
                 return [
                     item.model_copy(update={
+                        "source_name": source.source_name,
                         "registration_id": source.registration_id,
                         "can_download": (
                             item.type_id in available and resource_selection(item) is not None

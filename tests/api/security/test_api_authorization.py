@@ -809,6 +809,7 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     client.app.dependency_overrides[verify_token] = lambda: payload
     for extra in (
         {"title": "fake"}, {"staging_dir": "/tmp"}, {"user_id": 1}, {"registration_id": "fake"},
+        {"source_name": "资料馆"}, {"page_url": "https://video.example.org"}, {"thumbnail_url": "https://img.example.org"},
         {"resource": body}, {"media_type": "电视剧"}, {"media_source": "douban"}, {"media_id": 123},
         {"season": 0}, {"episodes": []}, {"season": None}, {"media_type": "电视剧", "season": 1},
         {"media_type": "电视剧", "season": -1, "episodes": [1]},

@@ -5,7 +5,10 @@ Title and media resource search, result discovery and recommendations.
 Search results can contain an optional `resource` next to `torrent_info`. Identify
 a version by the three fields `type_id`, `source_id` and `resource_id`. Keep
 distinct versions of a work. Only use the torrent download workflow for items
-with actual torrent data. Online candidates are read-only.
+with actual torrent data. Online candidates are read-only. The optional
+`source_name` is the registered display name. Use `source_id` for grouping.
+`page_url` and `thumbnail_url` are optional public HTTPS links to the original
+page and preview image. Never use them as playback or download inputs.
 
 ## Operations
 

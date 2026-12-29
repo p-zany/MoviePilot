@@ -41,7 +41,61 @@ def _check_text(value: str) -> str:
     return value
 
 
+# 只接收可直接展示的公开定位地址。限制原始字符集，避免浏览器和宿主对转义、分隔符或主机的解释不同。
+_DISPLAY_URL = re.compile(
+    r"https://(?P<host>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::443)?"
+    r"(?P<path>/[a-z0-9._~/-]*)?(?:\?(?P<query>[a-z0-9._~=&-]+))?",
+    re.I | re.ASCII,
+)
+_DISPLAY_QUERY_KEYS = {"id", "v", "video_id", "item_id", "clip_id", "w", "h", "width", "height"}
+_LOCAL_SUFFIXES = (".localhost", ".local", ".localdomain", ".internal", ".lan", ".home", ".arpa")
+# 即使没有查询参数，播放路由、下载入口和路径中的票据也不得当作原始页面或图片。
+_PRIVATE_SEGMENT = re.compile(
+    r"(?:\.{1,2}|play|playback|videoplayback|stream|download|strm|token|ticket|passkey|signature|sig|secret"
+    r"|auth|authorization|cookie|password|api[_-]?key|access[_-]?token|credential"
+    r"|.*\.(?:strm|m3u8?|mpd|mp4|mkv|webm|ts|torrent))",
+    re.I,
+)
+
+
+def _display_url(value: Optional[str]) -> Optional[str]:
+    """
+    只保留公开 HTTPS 域名、简单路径和定位或图片尺寸参数。逐个丢弃不合规的地址，不访问网络。
+    """
+    if not value or len(value) > 2048 or not (match := _DISPLAY_URL.fullmatch(value)):
+        return None
+    host = match["host"].lower()
+    if len(host) > 253 or host.endswith(_LOCAL_SUFFIXES):
+        return None
+    path = match["path"] or ""
+    if "//" in path or any(_PRIVATE_SEGMENT.fullmatch(part) for part in path.split("/")):
+        return None
+    if match["query"]:
+        seen: set[str] = set()
+        for pair in match["query"].lower().split("&"):
+            key, _, item = pair.partition("=")
+            if key not in _DISPLAY_QUERY_KEYS or key in seen or not item or "=" in item:
+                return None
+            seen.add(key)
+    return value
+
+
+def resource_source_name(value: object) -> str:
+    """
+    检查来源声明的展示名称，拒绝地址、凭据键值对和控制字符。
+
+    :param value: 搜索源声明的公开名称或缺省使用的来源标识
+    :return: 未经改写的来源名称
+    :raises ValueError: 名称不是短文本或可能包含私密内容
+    """
+    if not isinstance(value, str) or len(value) > 128 or ":" in value or "=" in value:
+        raise ValueError("资源来源名称无效")
+    return _check_text(value)
+
+
 _Text = Annotated[str, AfterValidator(_check_text)]
+_DisplayUrl = Annotated[Optional[str], AfterValidator(_display_url)]
+_SourceName = Annotated[str, AfterValidator(resource_source_name)]
 
 
 class _Contract(BaseModel):
@@ -113,6 +167,18 @@ class Resource(_MediaSelection):
     source_id: _Identifier = Field(..., description="提供此候选的搜索源标识")
     resource_id: _Text = Field(..., description="来源内稳定的资源标识，与媒体编号及任务编号独立")
     title: _Text = Field(..., description="来源提供的资源标题")
+    source_name: Optional[_SourceName] = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="宿主写入的注册来源名称，未声明时使用来源标识，仅供展示",
+    )
+    page_url: _DisplayUrl = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="来源的公开 HTTPS 原始页面，缺省或不合规时省略",
+    )
+    thumbnail_url: _DisplayUrl = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="来源的公开 HTTPS 缩略图，缺省或不合规时省略",
+    )
     duration_seconds: Optional[PositiveInt] = Field(default=None, description="时长，单位为秒，未知时留空")
     resolution: Optional[_Text] = Field(default=None, description="画面分辨率，例如 1080p，未知时留空")
     attributes: dict[str, JsonData] = Field(default_factory=dict, description="由资源类型声明约束的扩展属性")
@@ -213,6 +279,7 @@ class ResourceSource(Protocol):
     """
     搜索源异步检索资源，仅提供候选，不写入媒体库。
 
+    可额外声明字符串属性 ``source_name`` 作为公开名称，宿主在注册时读取，缺省时使用来源标识。
     可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
     未实现时不参与订阅，手动检索不会因此触发自动获取。
     """

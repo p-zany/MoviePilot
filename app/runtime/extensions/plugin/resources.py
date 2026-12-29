@@ -21,6 +21,7 @@ from app.domain.resources import (
     ResourceType,
     StagedAcquisitionProvider,
     is_resource_identifier,
+    resource_source_name,
 )
 
 
@@ -56,6 +57,7 @@ class RegisteredSource:
 
     :param plugin_id: 注册此来源的插件实例标识
     :param source_id: 注册时校验过的稳定来源标识
+    :param source_name: 注册时保存的来源展示名称，缺省使用来源标识
     :param source: 只在注册表锁外调用的异步搜索源
     :param types: 此搜索源声明支持的资源类型子集
     :param registration_id: 由宿主签发的本次来源注册标识，进程重启或重载后更换
@@ -63,6 +65,7 @@ class RegisteredSource:
 
     plugin_id: str
     source_id: str
+    source_name: str
     source: ResourceSource
     types: Mapping[str, ResourceType]
     registration_id: str = field(default_factory=lambda: uuid4().hex)
@@ -110,7 +113,9 @@ class _Declarations:
                 raise ValueError("资源来源已由宿主占用")
             _check_types(type_ids, result.types)
             types = MappingProxyType({key: result.types[key] for key in type_ids})
-            _insert(result.sources, source_id, RegisteredSource(plugin_id, source_id, source, types))
+            label = getattr(source, "source_name", None)
+            name = resource_source_name(source_id if label is None else label)
+            _insert(result.sources, source_id, RegisteredSource(plugin_id, source_id, name, source, types))
         for provider in capabilities.providers:
             if not isinstance(provider, AcquisitionProvider) or not inspect.iscoroutinefunction(provider.acquire):
                 raise ValueError("资源获取方式必须实现异步获取")

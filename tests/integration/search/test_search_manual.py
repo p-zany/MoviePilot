@@ -797,6 +797,8 @@ def resource_search(manual_owner, monkeypatch):
         return [
             Resource(
                 type_id="video.clip", source_id="sample.source", resource_id=key, title="Show",
+                page_url=f"https://video.example.org/watch?id={key}",
+                thumbnail_url=f"https://cdn.example.org/{key}.jpg" if key == "first" else None,
                 media_source=request.media_source, media_id=request.media_id, media_type=request.media_type,
                 season=request.season, episodes=(1, 2) if request.season is not None else (),
             )
@@ -804,7 +806,9 @@ def resource_search(manual_owner, monkeypatch):
         ]
 
     registry = ResourceRegistry()
-    source = SimpleNamespace(source_id="sample.source", type_ids=("video.clip",), search=AsyncMock(side_effect=search))
+    source = SimpleNamespace(
+        source_id="sample.source", source_name="公开资料库", type_ids=("video.clip",), search=AsyncMock(side_effect=search),
+    )
     registry.replace("Sample", ResourceCapabilities(
         types=(ResourceType(type_id="video.clip", name="视频"),), sources=(source,),
     ))
@@ -912,6 +916,13 @@ async def test_exact_resource_only_result_round_trips_special_season(resource_se
     assert isinstance(restored, SearchLastContextData)
     assert restored.results[0].resource.episodes == (1, 2)
     assert restored.results[0].resource.season == 0
+    for item, cached in zip(items, restored.results, strict=True):
+        resource = item["resource"]
+        assert resource == cached.resource.model_dump(mode="json")
+        assert resource["source_name"] == "公开资料库"
+        assert resource["page_url"] == f"https://video.example.org/watch?id={resource['resource_id']}"
+    assert items[0]["resource"]["thumbnail_url"] == "https://cdn.example.org/first.jpg"
+    assert "thumbnail_url" not in items[1]["resource"]
     assert not (await endpoint.search_latest_context(TokenPayload(sub=18))).data.results
 
 

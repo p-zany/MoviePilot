@@ -162,6 +162,34 @@ def test_source_snapshot_tracks_registration_instead_of_plugin_object() -> None:
     assert not registry.has_sources() and not registry.is_current(current)
 
 
+def test_source_name_is_optional_and_snapshotted_only_on_successful_registration() -> None:
+    """
+    旧来源按标识展示。名称变更只随成功的整批替换生效。
+    """
+    registry = ResourceRegistry()
+    valid = _declarations(_Adapter())
+    registry.replace("Demo", valid)
+    original, = registry.source_snapshot()
+    assert original.source_name == original.source_id
+    source = SimpleNamespace(source_id="demo.search", type_ids=("demo.video",), search=original.source.search)
+    declared = replace(valid, sources=(source,))
+    for name in (123, "", " 资料馆", "名称\n换行", "长" * 129, "https://example.org", "token=private", "Cookie: private"):
+        source.source_name = name
+        with pytest.raises(ValueError):
+            registry.replace("Demo", declared)
+        assert registry.is_current(original)
+    source.source_name = None
+    registry.replace("Demo", declared)
+    assert registry.source_snapshot()[0].source_name == source.source_id
+    source.source_name = "资料馆"
+    registry.replace("Demo", declared)
+    current, = registry.source_snapshot()
+    source.source_name = "新名称"
+    assert current.source_name == "资料馆"
+    registry.replace("Demo", declared)
+    assert registry.source_snapshot()[0].source_name == "新名称"
+
+
 def test_staged_provider_requires_single_supported_provider_and_current_source() -> None:
     """
     不把非暂存提供者、同类型的多个提供者或旧注册快照用于交付。

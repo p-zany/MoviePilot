@@ -644,7 +644,8 @@ token exchange downloads retain their existing credential rules.
 ## Collection Counts And Pagination
 
 - Search results may include a `resource` object. Keep versions distinct by
-  `type_id`, `source_id`, and `resource_id`. When `torrent_info` is absent,
+  `type_id`, `source_id`, and `resource_id`. The optional `source_name`, `page_url`,
+  and `thumbnail_url` are for display only. When `torrent_info` is absent,
   treat the candidate as read-only and never pass it to a torrent downloader.
 
 - Search SSE `manual_paging=true` is a Web-only page-by-page mode and adds no Agent

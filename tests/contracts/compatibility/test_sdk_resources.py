@@ -190,6 +190,49 @@ def test_declared_attributes_reject_omissions_coercion_and_unknowns(attributes: 
         _VIDEO.validate_resource(candidate)
 
 
+def test_public_display_links_are_optional_and_survive_schema_validation() -> None:
+    """
+    旧来源无需填充新字段。公开定位链接不经重写，含额外参数的图片独立校验。
+    """
+    fields = {
+        "source_name": "资料库",
+        "page_url": "https://media.example.org/watch?v=vid_123-456",
+        "thumbnail_url": "https://img.example.org:443/cover/vid_123-456.jpg?w=320&h=180",
+    }
+    old = Resource.model_validate({**_CLIP, "attributes": {"channel": "资料馆"}})
+    assert fields.keys().isdisjoint(old.model_dump())
+    video = _VIDEO.validate_resource(old.model_copy(update=fields))
+    assert video.model_dump(mode="json", include=set(fields)) == fields
+    assert Resource.model_validate_json(video.model_dump_json()) == video
+
+
+@pytest.mark.parametrize("address", [
+    "", "javascript:alert(1)", "data:text/html,html", "//media.example.org/poster", "http://media.example.org",
+    "https:///missing", "https://localhost/a", "https://media.local/a", "https://127.0.0.1/a",
+    "https://[::1]/a", "https://0x7f.1/a", "https://media.example.org:8000/a", "https://@media.example.org/a",
+    "https://name:password@media.example.org/a", "https://media.example.org\\@example.net/a",
+    "https://media.example.org/a\n", "https://media.example.org/a b", "https://media.example.org/%0d%0a",
+    "https://media.example.org//example.net", "https://media.example.org/../a", "https://media.example.org/a#part",
+    "https://media.example.org/play/secret", "https://media.example.org/video.strm", "https://media.example.org/a.m3u8",
+    "https://media.example.org/watch?token=private", "https://media.example.org/watch?%74oken=private",
+    "https://media.example.org/watch?v=one&signature=private", "https://media.example.org/watch?id=one=two",
+    "https://media.example.org/watch?id=1&ID=2", "https://media.example.org/access_token/private",
+    "https://media.example.org/watch?id=", "https://media.example.org/" + "a" * 2048,
+])
+def test_unsafe_link_is_omitted_without_discarding_other_display_fields(address: str) -> None:
+    """
+    每个链接独立处理，伪造的已构造对象也必须在宿主边界重新检查。
+    """
+    valid = "https://archive.example.org/record/123"
+    video = Resource.model_validate({
+        **_CLIP, "page_url": address, "thumbnail_url": valid, "attributes": {"channel": "资料馆"},
+    })
+    assert "page_url" not in video.model_dump() and video.thumbnail_url == valid
+    copied = video.model_copy(update={"page_url": valid, "thumbnail_url": address})
+    result = _VIDEO.validate_resource(copied)
+    assert "thumbnail_url" not in result.model_dump() and result.page_url == valid
+
+
 def test_specials_preserve_their_episode_numbers() -> None:
     """
     第零季是特别篇，不能按未指定季处理。
@@ -228,6 +271,7 @@ def test_query_and_candidate_require_unambiguous_media_and_episodes(fields: dict
         {"resource_id": " "},
         {"title": " 示例"},
         {"duration_seconds": 0},
+        {"source_name": 1}, {"page_url": False}, {"thumbnail_url": []},
         {"provider_id": "from-client"},
     ],
 )

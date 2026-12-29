@@ -99,10 +99,14 @@ async def test_only_live_snapshot_can_be_retried_with_same_history_key(movie) ->
     assert await _submit() is None
     movie.provider.acquire.assert_awaited_once()
     batch = movie.registry.source_snapshot()[0].registration_id
-    movie.row.resource = movie.row.resource.model_copy(update={"registration_id": batch})
+    movie.row.resource = movie.row.resource.model_copy(update={
+        "registration_id": batch, "source_name": "新名称", "page_url": "https://video.example.org/123",
+        "thumbnail_url": "https://img.example.org/123.jpg",
+    })
     assert await _submit() == first
     retry = movie.provider.acquire.await_args.args[0]
     assert retry.staging_dir != request.staging_dir and not Path(retry.staging_dir).exists()
+    assert {"source_name", "page_url", "thumbnail_url"}.isdisjoint(retry.resource.model_dump())
 
 
 @pytest.mark.asyncio

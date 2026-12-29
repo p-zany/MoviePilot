@@ -252,7 +252,10 @@ async def _acquire(
     provider = registry.staged_provider(source, candidate.type_id)
     if provider is None:
         return None
-    resource = source.types[candidate.type_id].validate_resource(candidate)
+    # 手动和订阅共用同一交付边界，来源展示信息不能作为获取参数。
+    resource = source.types[candidate.type_id].validate_resource(candidate).model_copy(
+        update={"source_name": None, "page_url": None, "thumbnail_url": None},
+    )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()
     try:
         await _worker(stage.create)

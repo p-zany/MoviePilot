@@ -89,6 +89,8 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
         {"attributes": {"channel": "资料馆", "labels": [{"site_cookie": "private"}]}},
         {"attributes": {"channel": "资料馆", "labels": [{"link": "https://example.invalid/video"}]}},
         {"attributes": {"channel": "资料馆", "labels": ["token=private"]}},
+        {"attributes": {"channel": "资料馆", "labels": [{"page_url": "https://video.example.org"}]}},
+        {"title": "https://video.example.org/watch"},
         {"resource_id": "magnet:?sample"}, {"title": "untrusted\nheader"},
     ]
     first = _source(
@@ -109,6 +111,28 @@ async def test_scope_and_schema_reject_only_invalid_candidates() -> None:
     assert all(not item.can_download and "can_download" not in item.model_dump() for item in items)
     assert all(item.title == video.title and item.media_id == "123" for item in items)
     assert all(item.attributes == {"channel": "资料馆", "verified": False, "labels": []} for item in items)
+
+
+@pytest.mark.asyncio
+async def test_source_display_uses_registration_without_changing_selection_or_deduplication() -> None:
+    """
+    展示名称由注册快照覆盖。页面不同的重复版本只保留首条，来源同名时仍分别返回。
+    """
+    video = _video()
+    page = "https://video.example.org/watch?v=one"
+    displayed = video.model_copy(update={"page_url": page, "source_name": "伪造名称"})
+    first = _source("first", displayed, video.model_copy(update={"page_url": "https://video.example.org/another"}))
+    second = _source("second", displayed.model_copy(update={"source_id": "second", "page_url": "file:///private"}))
+    legacy = _source("legacy", displayed.model_copy(update={"source_id": "legacy"}))
+    first.source_name = second.source_name = "资料馆"
+    registry = _registry(first, second, legacy)
+    first.source_name = "未注册"
+    results = await resources.search_resources(_movie(), registry=registry)
+    assert [(item.source_id, item.source_name, item.page_url) for item in results] == [
+        ("first", "资料馆", page), ("second", "资料馆", None), ("legacy", "legacy", page),
+    ]
+    assert resources.resource_selection(results[0]) == resources.resource_selection(video)
+    assert displayed.source_name == "伪造名称"
 
 
 @pytest.mark.asyncio
@@ -330,7 +354,7 @@ def test_builtin_bt_preserves_ids_across_url_changes_and_distinguishes_sites() -
     first = resources.torrent_resource(context)
     assert first and (first.type_id, first.source_id) == ("bt.torrent", "builtin.bt")
     assert first.media_id == "123" and first.title == "镜子"
-    assert "can_download" not in first.model_dump()
+    assert {"can_download", "source_name", "page_url", "thumbnail_url"}.isdisjoint(first.model_dump())
     torrent.enclosure = "https://example.invalid/changed"
     assert first == resources.torrent_resource(context)
     assert not any(value in first.model_dump_json() for value in ["private", "副标题", "example.invalid"])
