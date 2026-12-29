@@ -809,7 +809,7 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
     client.app.dependency_overrides[verify_token] = lambda: payload
     for extra in (
         {"title": "fake"}, {"staging_dir": "/tmp"}, {"user_id": 1}, {"registration_id": "fake"},
-        {"match_warning": "假提示"}, {"confirm_match": True},
+        {"match_warning": "假提示"}, {"view_only": False}, {"episode_choices": [1]},
         {"source_name": "资料馆"}, {"page_url": "https://video.example.org"}, {"thumbnail_url": "https://img.example.org"},
         {"resource": body}, {"media_type": "电视剧"}, {"media_source": "douban"}, {"media_id": 123},
         {"season": 0}, {"episodes": []}, {"season": None}, {"media_type": "电视剧", "season": 1},
@@ -833,6 +833,10 @@ def test_resource_download_requires_personal_admin_token_and_identity_only(permi
         assert client.post(path, headers=headers, json={**body, "confirm_match": invalid}).status_code == 422
     assert client.post(path, headers=headers, json={**body, "confirm_match": True}).status_code == 200
     assert operation.await_count == 3 and operation.await_args.args[0].confirm_match
+    del body["season"], body["episodes"]
+    body["media_type"] = "电影"
+    assert client.post(path, headers=headers, json={**body, "confirm_match": True}).status_code == 200
+    assert operation.await_count == 4 and operation.await_args.args[0].confirm_match
 
 
 @pytest.mark.parametrize("suffix", ["", "/stream"])
@@ -850,3 +854,30 @@ def test_episode_search_requires_tv_season_and_positive_episode(permission_api, 
         response = client.get("/search/media/7" + suffix, params={**base, **invalid})
         assert response.status_code in (400, 422)
     search_endpoint.SearchChain.assert_not_called()
+
+
+def test_expand_author_requires_personal_search_permission_and_anchor_only(permission_api):
+    """
+    展开权限与手动搜索相同，仅接受已认证账号的锚点，不接受网址、关键词、集号或指定用户。
+    """
+    client, user, _ = permission_api
+    client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
+    expand = AsyncMock(return_value=[])
+    search_endpoint.SearchChain.return_value.search_resource_author = expand
+    path = "/search/resource/author"
+    body = {
+        "source_id": "demo", "type_id": "demo.video", "resource_id": "first", "author_id": "channel",
+        "media_source": "themoviedb", "media_type": "电视剧", "media_id": "123", "season": 0, "registration_id": "batch",
+    }
+    user.permissions = {}
+    assert client.post(path, json=body).status_code == 403
+    user.permissions = {"search": True}
+    for extra in ({"episode": 2}, {"user_id": 17}, {"author_url": "https://demo.example.org"}, {"keyword": "test"},
+                  {"season": True}, {"media_type": "电影"}, {"registration_id": ""}, {"author_id": ""}):
+        assert client.post(path, json={**body, **extra}).status_code == 422
+    expand.assert_not_awaited()
+    response = client.post(path, json=body)
+    assert response.json()["success"] and response.json()["data"] == []
+    assert expand.await_args.args[0] == user.id and expand.await_args.args[1].model_dump() == body
+    expand.return_value = None
+    assert not client.post(path, json=body).json()["success"]

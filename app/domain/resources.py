@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Final, Optional, Protocol, Self, runtime_checkable
+from typing import Annotated, Final, Literal, Optional, Protocol, Self, runtime_checkable
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
@@ -47,7 +47,7 @@ _DISPLAY_URL = re.compile(
     r"(?P<path>/[a-z0-9._~/-]*)?(?:\?(?P<query>[a-z0-9._~=&-]+))?",
     re.I | re.ASCII,
 )
-_DISPLAY_QUERY_KEYS = {"id", "v", "video_id", "item_id", "clip_id", "w", "h", "width", "height"}
+_DISPLAY_QUERY_KEYS = {"id", "v", "video_id", "item_id", "clip_id", "list", "w", "h", "width", "height"}
 _LOCAL_SUFFIXES = (".localhost", ".local", ".localdomain", ".internal", ".lan", ".home", ".arpa")
 # 即使没有查询参数，播放路由、下载入口和路径中的票据也不得当作原始页面或图片。
 _PRIVATE_SEGMENT = re.compile(
@@ -156,6 +156,18 @@ class SearchRequest(_MediaSelection):
     runtime_minutes: Optional[PositiveInt] = Field(default=None, description="参考片长，单位为分钟")
 
 
+class ResourcePlaylist(_Contract):
+    """
+    候选所属的公开播放列表。列表只表示收录关系，不能替代视频作者身份。
+    """
+
+    id: _Text = Field(max_length=128, description="来源内稳定的列表编号")
+    title: _Text = Field(max_length=256, description="公开列表标题")
+    page_url: _DisplayUrl = Field(
+        default=None, exclude_if=lambda value: value is None, description="公开列表页，地址不合规时省略",
+    )
+
+
 class Resource(_MediaSelection):
     """
     一条资源候选，由类型、来源和来源内的稳定标识共同定位。
@@ -167,9 +179,38 @@ class Resource(_MediaSelection):
     source_id: _Identifier = Field(..., description="提供此候选的搜索源标识")
     resource_id: _Text = Field(..., description="来源内稳定的资源标识，与媒体编号及任务编号独立")
     title: _Text = Field(..., description="来源提供的资源标题")
+    match_level: Optional[Literal["high", "possible", "low"]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="来源给出的匹配程度，不代表精确概率",
+    )
+    source_order: Optional[int] = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None, description="候选在当前来源内的原始顺序",
+    )
+    author_id: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None, description="实际发布作者的来源内稳定编号",
+    )
+    author_name: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None, description="视频发布作者的公开名称",
+    )
+    author_url: _DisplayUrl = Field(
+        default=None, exclude_if=lambda value: value is None, description="作者公开主页，地址不合规时省略",
+    )
+    playlists: tuple[ResourcePlaylist, ...] = Field(
+        default=(), strict=False, max_length=20, exclude_if=lambda value: not value,
+        description="收录该候选的公开列表，不作为作者、季集或权限依据",
+    )
+    view_only: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="来源限制为只读，人工确认也不能交付",
+    )
+    episode_choices: tuple[PositiveInt, ...] = Field(
+        default=(), max_length=1000, exclude_if=lambda value: not value,
+        description="仅在单集未知时可供人工选择的本季真实集号，由宿主复核范围",
+    )
+    can_expand: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="可继续查询同剧同季同作者的候选，须经宿主复核",
+    )
     match_warning: Optional[_Text] = Field(
         default=None, max_length=128, exclude_if=lambda value: value is None,
-        description="单集匹配需人工核对的具体疑点，未指定集号时仅供查看，订阅不得提交",
+        description="电影或单集需人工核对的具体疑点，订阅不得提交",
     )
     source_name: Optional[_SourceName] = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -284,6 +325,7 @@ class ResourceSource(Protocol):
     搜索源异步检索资源，仅提供候选，不写入媒体库。
 
     可额外声明字符串属性 ``source_name`` 作为公开名称，宿主在注册时读取，缺省时使用来源标识。
+    可选的异步方法 ``search_author(request, author_id)`` 只检索本次目标季中该发布作者的候选。
     可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
     未实现时不参与订阅，手动检索不会因此触发自动获取。
     """

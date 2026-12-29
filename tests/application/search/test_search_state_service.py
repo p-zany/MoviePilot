@@ -135,6 +135,17 @@ def test_scoped_context_is_atomic_and_never_falls_back_to_legacy_results():
         latest = await service.async_load_context(1)
         assert latest.params["keyword"] == latest.diagnostics.search_id == "third"
         assert (await service.async_load_context(2)).diagnostics.search_id == "second"
+        state, revision = await service.async_context_version(1)
+        assert state == latest and revision and "_revision" not in state.model_dump()
+        assert not await service.async_save_context(1, contexts[0], expected=revision, current=lambda: False)
+        assert not await service.async_save_context(1, contexts[0], expected="stale")
+        assert not await service.async_save_context(2, contexts[0], expected=revision)
+        saved["params_context_4"] = state.model_dump(mode="json")
+        legacy, missing = await service.async_context_version(4)
+        assert legacy == state and not missing
+        assert not await service.async_save_context(4, contexts[0], expected=missing)
+        assert await service.async_save_context(1, contexts[1], expected=revision, current=lambda: True)
+        assert (await service.async_context_version(1))[1] != revision
 
     asyncio.run(execute())
-    assert writes == ["params_context_1", "params_context_2", "params_context_1"]
+    assert writes == ["params_context_1", "params_context_2", "params_context_1", "params_context_1"]

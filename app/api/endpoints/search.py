@@ -28,6 +28,7 @@ from app.schemas.context import Context as _SchemaContext
 from app.schemas.context import SubtitleInfo as _SchemaSubtitleInfo
 from app.schemas.media import resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
+from app.schemas.search import SearchAuthorRequest as _SchemaSearchAuthorRequest
 from app.schemas.search import SearchLastContextData as _SchemaSearchLastContextData
 from app.schemas.search import SearchRecommendStatusData as _SchemaSearchRecommendStatusData
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
@@ -479,6 +480,25 @@ async def search_latest_context(_: _SchemaTokenPayload = Depends(require_operati
             "params": context.params, "results": projected, "diagnostics": context.diagnostics,
         })
     return _SchemaResponse(success=True, data=context)
+
+
+@router.post(
+    "/resource/author",
+    summary="展开最近剧集搜索中同一作者的更多候选",
+    response_model=List[_SchemaContext],
+)
+async def search_resource_author(
+    anchor: _SchemaSearchAuthorRequest,
+    token: _SchemaTokenPayload = Depends(require_operation_token("search.torrents")),
+) -> Any:
+    """
+    只返回同一搜索快照内新增或补充播放列表的候选，不接受作者网址、关键词或客户端指定的账号。
+    """
+    user_id = _search_user_id(token)
+    items = await SearchChain().search_resource_author(user_id, anchor) if user_id else None
+    if items is None:
+        return _SchemaResponse(success=False, message="未能展开作者资源，请重试或重新搜索")
+    return _SchemaResponse(success=True, data=items)
 
 
 @router.get(

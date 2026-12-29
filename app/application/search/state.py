@@ -3,7 +3,9 @@
 """
 
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
+from uuid import uuid4
 
+from app.runtime.cache import async_cache_mutation
 from app.schemas.media import parse_media_key, resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
@@ -149,14 +151,48 @@ class SearchStateService:
         """
         return normalize_search_params(await self._async_load_cache(self._params_key))
 
-    async def async_save_context(self, user_id: int, context: "SearchLastContextData") -> None:
+    async def async_save_context(
+        self, user_id: int, context: "SearchLastContextData", *,
+        expected: Optional[str] = None, current: Optional[Callable[[], bool]] = None,
+    ) -> bool:
         """
-        一次写入当前用户的完整参数、结果与诊断，避免并发请求交叉拼接。
+        同一用户的搜索发布与按需扩展共用短写锁，来源查询期间不持锁。
 
         :param user_id: 已由入口认证的用户主键
-        :param context: 仅在搜索正常完成后发布的完整快照
+        :param context: 本次要发布的完整快照
+        :param expected: 仅扩展时要求原缓存版本仍有效，内容相同的新搜索也会换版
+        :param current: 写入前复核来源注册是否仍有效
+        :return: 是否成功发布。扩展须回读验证，避免写入失败仍报告成功
         """
-        await self._async_save_cache(context.model_dump(mode="json"), f"{self._params_key}_context_{user_id}")
+        key = f"{self._params_key}_context_{user_id}"
+        revision = uuid4().hex
+        payload = {**context.model_dump(mode="json"), "_revision": revision}
+        async with async_cache_mutation(f"search-context-{user_id % 64}"):
+            if expected is not None:
+                cached = await self._async_load_cache(key)
+                if not expected or not isinstance(cached, dict) or cached.get("_revision") != expected:
+                    return False
+            if current is not None and not current():
+                return False
+            await self._async_save_cache(payload, key)
+            if expected is None:
+                return True
+            stored = await self._async_load_cache(key)
+            return isinstance(stored, dict) and stored.get("_revision") == revision
+
+    async def async_context_version(self, user_id: int) -> tuple["SearchLastContextData", str]:
+        """
+        原子读取用户快照与仅在宿主内部使用的缓存版本。旧记录可浏览，重新搜索后才允许扩展。
+
+        :param user_id: 已认证用户主键
+        :return: 同一条记录的搜索上下文及版本
+        """
+        from app.schemas.search import SearchLastContextData
+
+        value = await self._async_load_cache(f"{self._params_key}_context_{user_id}")
+        if not isinstance(value, dict):
+            return SearchLastContextData(), ""
+        return SearchLastContextData.model_validate(value), value.get("_revision") or ""
 
     async def async_load_context(self, user_id: int) -> "SearchLastContextData":
         """
@@ -165,10 +201,8 @@ class SearchStateService:
         :param user_id: 已由入口认证的用户主键
         :return: 完整快照；首次搜索前返回空参数和结果且诊断为 None
         """
-        from app.schemas.search import SearchLastContextData
-
-        value = await self._async_load_cache(f"{self._params_key}_context_{user_id}")
-        return SearchLastContextData.model_validate(value) if isinstance(value, dict) else SearchLastContextData()
+        context, _ = await self.async_context_version(user_id)
+        return context
 
     def load_results(self) -> Any:
         """

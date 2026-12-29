@@ -19,7 +19,7 @@ import anyio
 from app.application.history import get_download_owner
 from app.chain.download.delivery import deliver_resource
 from app.chain.search import SearchChain
-from app.chain.search.resources import resource_selection
+from app.chain.search.resources import automatic_resource, resource_selection, select_episode
 from app.domain.resources import (
     AcquisitionRequest,
     AcquisitionResult,
@@ -58,18 +58,19 @@ def _candidate(selection: ResourceDownloadRequest, snapshot: SearchLastContextDa
     # 先按身份核对唯一性，再绑定这次请求的确认状态，不能靠确认标记挑选重复候选。
     identity = selection.model_copy(update={"confirm_match": False})
     matches = [
-        row for row in snapshot.results
+        (row, target) for row in snapshot.results
         if isinstance(row, Context) and row.resource is not None
-        and resource_selection(row.resource) == identity
+        and (target := select_episode(row.resource, selection.episodes)) is not None
+        and resource_selection(target) == identity
     ]
     if len(matches) != 1:
         return None
-    row = matches[0]
-    media, resource = row.media_info, row.resource
+    row, resource = matches[0]
+    media = row.media_info
     if (
-        not resource or row.torrent_info
+        row.torrent_info
         or bool(resource.match_warning) != selection.confirm_match
-        or (resource.match_warning and (not resource.can_download or len(selection.episodes) != 1))
+        or not resource.can_download
         or row.resource_source != "search" or not row.media_info_is_target or not isinstance(media, MediaInfo)
         or media.media_source != selection.media_source or media.media_id != selection.media_id
         or media.type != selection.media_type or media.episode_group
@@ -258,7 +259,11 @@ async def _acquire(
         return None
     # 手动和订阅共用同一交付边界，来源展示信息不能作为获取参数。
     resource = source.types[candidate.type_id].validate_resource(candidate).model_copy(
-        update={"source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None},
+        update={
+            "source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None,
+            "match_level": None, "author_id": None, "author_name": None, "author_url": None,
+            "source_order": None, "playlists": (), "can_expand": False,
+        },
     )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()
     try:
@@ -305,7 +310,7 @@ async def acquire_subscription_resource(
     :return: 核实落盘和历史后的下载编号，拒绝、失败或失效时返回空
     """
     selection = resource_selection(candidate)
-    if not selection or candidate.match_warning or not candidate.can_download or not get_download_owner():
+    if not selection or not automatic_resource(candidate) or not candidate.can_download or not get_download_owner():
         return None
 
     async def resolve() -> tuple[ResourceRegistry, Optional[Resource]]:

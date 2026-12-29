@@ -476,8 +476,9 @@ class Context(BaseModel):
         """
         JSON 数组在缓存读回后为列表，仅还原集号元组，其他字段仍由资源契约严格校验。
         """
-        if isinstance(value, dict) and isinstance(value.get("episodes"), list):
-            return {**value, "episodes": tuple(value["episodes"])}
+        if isinstance(value, dict):
+            return {**value, **{key: tuple(value[key]) for key in ("episodes", "episode_choices")
+                                if isinstance(value.get(key), list)}}
         return value
 
 

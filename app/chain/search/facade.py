@@ -20,6 +20,7 @@ from app.chain.search.pagination import SearchPaginationOwner
 from app.chain.search.plan import SearchPlanOwner
 from app.chain.search.provider import SearchProviderOwner
 from app.chain.search.recommend import SearchRecommendOwner
+from app.chain.search.resources import expand_author
 from app.chain.search.result import SearchResultOwner
 from app.chain.search.site import SearchSiteOwner
 from app.chain.search.subtitle import SearchSubtitleOwner
@@ -30,7 +31,8 @@ from app.schemas.mediaserver import NotExistMediaInfo
 from app.schemas.types import EventType, MediaSource, MediaType
 
 if TYPE_CHECKING:
-    from app.schemas.search import SearchLastContextData
+    from app.schemas.context import Context as SearchContext
+    from app.schemas.search import SearchAuthorRequest, SearchLastContextData
 
 _PUBLIC_MODULE = "app.chain.search"
 _Handler = TypeVar("_Handler", bound=Callable[..., Any])
@@ -62,6 +64,14 @@ class SearchChain(ChainBase):
         """
         async for event in SearchManualOwner.events(cast(_SearchOwnerBase, self), params=params):
             yield event
+
+    async def search_resource_author(
+        self, user_id: int, anchor: "SearchAuthorRequest",
+    ) -> Optional[list["SearchContext"]]:
+        """
+        复用当前用户最近的详情搜索展开同一来源和季内的发布作者。
+        """
+        return await expand_author(cast(_SearchOwnerBase, self), user_id, anchor)
 
     def configure_subscription_site_budget(
         self,

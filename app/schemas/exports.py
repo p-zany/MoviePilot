@@ -523,6 +523,7 @@ SCHEMA_EXPORTS = {
     'RuleTestData': ('app.schemas.system', 'RuleTestData'),
     'ScheduleInfo': ('app.schemas.dashboard', 'ScheduleInfo'),
     'ScheduleProgress': ('app.schemas.dashboard', 'ScheduleProgress'),
+    'SearchAuthorRequest': ('app.schemas.search', 'SearchAuthorRequest'),
     'SearchDiagnosticCounts': ('app.schemas.search', 'SearchDiagnosticCounts'),
     'SearchDiagnosticRejection': ('app.schemas.search', 'SearchDiagnosticRejection'),
     'SearchDiagnosticRuleGroup': ('app.schemas.search', 'SearchDiagnosticRuleGroup'),

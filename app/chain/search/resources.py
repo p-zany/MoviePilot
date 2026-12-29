@@ -5,10 +5,14 @@
 import asyncio
 import inspect
 import re
+import threading
 from collections.abc import Sequence
-from typing import Optional, TypedDict
+from itertools import islice
+from typing import TYPE_CHECKING, Optional, TypedDict
 
 from app.application.subscription.activity import current_activity_run
+from app.chain.search.contract import _SearchOwnerBase
+from app.chain.tmdb import TmdbChain
 from app.domain.context import Context, MediaInfo
 from app.domain.resources import (
     BUILTIN_BT_SOURCE_ID,
@@ -23,9 +27,22 @@ from app.schemas.download import ResourceDownloadRequest
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
+if TYPE_CHECKING:
+    from app.schemas.context import Context as SearchContext
+    from app.schemas.search import SearchAuthorRequest, SearchLastContextData
+
 # 含排队在内的单轮等待上限，避免慢源让整页结果一直不能交付。
 _SOURCE_TIMEOUT_SECONDS = 20.0
 _MAX_ACTIVE_SOURCES = 4
+# 单次作者展开只取前一百条。核对未知集号时，每个来源至多查询四季的分集资料。
+_MAX_AUTHOR_ITEMS = 100
+_MAX_CHOICE_SEASONS = 4
+# 每个来源的分集核验共享总预算，给候选投影预留时间。
+_CHOICE_TIMEOUT_SECONDS = 3.0
+_PROJECTION_RESERVE_SECONDS = 0.1
+# 作者展开不排队，同一用户限一次在途请求，进程内共用四个名额。
+_author_guard = threading.Lock()
+_active_authors: set[int] = set()
 # 除类型校验外，拒绝扩展属性中常见的凭据字段和传输地址。来源只需提供稳定标识。
 _PRIVATE_FIELD = re.compile(
     r"(?:cookie|authorization|password|passkey|secret|token|ticket|api[_-]?key|signature|enclosure)$", re.I
@@ -161,11 +178,13 @@ def _matches(request: SearchRequest, candidate: Resource) -> bool:
         return False
     if request.season is not None and request.season != candidate.season:
         return False
+    if candidate.view_only or request.media_type == MediaType.MOVIE.value:
+        return True
     if candidate.match_warning:
         if request.media_type != MediaType.TV.value or len(candidate.episodes) > 1:
             return False
         if not candidate.episodes:
-            # 来源没有提议单集身份时，只能查看，不根据本次请求补齐集号。
+            # 未识别集号时不根据请求猜测，仅允许在核实范围中手动选择。
             return True
     return not request.episodes or (len(candidate.episodes) == 1 and candidate.episodes[0] in request.episodes)
 
@@ -181,8 +200,11 @@ def _validate(source: RegisteredSource, request: SearchRequest, value: object) -
         if not declared:
             return None
         candidate = declared.validate_resource(value)
-        # 只有两个经过资源契约校验的顶层地址可含网址。仍须递归检查扩展属性和其他展示值。
-        public = candidate.model_dump(mode="json", exclude={"page_url", "thumbnail_url", "source_name"})
+        # 仅允许契约中经过白名单检查的地址，列表标题和编号也要进行公开性校验。
+        public = candidate.model_dump(mode="json", exclude={
+            "page_url": True, "thumbnail_url": True, "source_name": True, "author_url": True,
+            "playlists": {"__all__": {"page_url"}},
+        })
         if _matches(request, candidate) and _is_public(public):
             return candidate
     # 扩展属性的验证器和序列化器由插件提供，异常正文可能含原始资源。
@@ -198,6 +220,8 @@ def resource_selection(item: Resource) -> Optional[ResourceDownloadRequest]:
     :param item: 已按来源类型校验的资源候选
     :return: 可提交的电影或单集身份，缺失身份或多集包返回空
     """
+    if item.view_only or item.episode_choices or (item.match_level in ("possible", "low") and not item.match_warning):
+        return None
     try:
         identity = item.model_dump(include=set(ResourceDownloadRequest.model_fields), exclude_defaults=True)
         return ResourceDownloadRequest.model_validate(identity)
@@ -225,9 +249,122 @@ def _downloadable_types(
     return available
 
 
+def select_episode(item: Resource, episodes: tuple[int, ...]) -> Optional[Resource]:
+    """
+    将已核实范围内的一次人工选择落实为具体单集，不得改写已声明集号的资源。
+
+    :param item: 宿主留存的候选
+    :param episodes: 本次选择的集号，电影为空
+    :return: 具备明确目标的候选，不符合范围返回空
+    """
+    if item.view_only:
+        return None
+    if not item.episode_choices:
+        return item
+    if item.episodes or not item.match_warning or len(episodes) != 1 or episodes[0] not in item.episode_choices:
+        return None
+    return item.model_copy(update={"episodes": episodes, "episode_choices": ()})
+
+
+async def _verified_choices(request: SearchRequest, season: int, stop: float) -> set[int]:
+    """
+    独立核验原始分集编号，缺失、重复或有歧义的资料不授予手动选择权限。
+    """
+    if request.media_source != MediaSource.TMDB.value or not request.media_id or request.media_type != MediaType.TV.value:
+        return set()
+    try:
+        async with asyncio.timeout_at(stop) as budget:
+            rows = await TmdbChain().async_tmdb_episodes(tmdbid=int(request.media_id), season=season)
+        if budget.expired():
+            return set()
+        numbers = {row.episode_number for row in rows if row.season_number == season}
+        if len(numbers) != len(rows):
+            return set()
+        return {n for n in numbers if type(n) is int and n > 0 and (not request.episodes or n in request.episodes)}
+    except Exception as error:  # noqa: BLE001
+        logger.debug(f"未能核实手动选集范围：{type(error).__name__}")
+        return set()
+
+
+async def _manual_choices(
+    request: SearchRequest, items: list[Resource], source_deadline: Optional[float],
+) -> list[Resource]:
+    """
+    只收窄来源声明的范围，按季复用核验结果，核验失败仍保留可浏览的候选。
+    """
+    clock = asyncio.get_running_loop().time
+    stop = clock() + _CHOICE_TIMEOUT_SECONDS
+    if source_deadline is not None:
+        stop = min(stop, source_deadline - _PROJECTION_RESERVE_SECONDS)
+    verified: dict[int, set[int]] = {}
+    result = []
+    for item in items:
+        if not item.episode_choices:
+            result.append(item)
+            continue
+        allowed: set[int] = set()
+        season = item.season
+        if season is not None and not item.episodes and not item.view_only and item.match_warning:
+            if season not in verified and len(verified) < _MAX_CHOICE_SEASONS and clock() < stop:
+                verified[season] = await _verified_choices(request, season, stop)
+            allowed = verified.get(season, set())
+        choices = tuple(sorted(allowed.intersection(item.episode_choices)))
+        result.append(item.model_copy(update={"episode_choices": choices, "view_only": not choices}))
+    return result
+
+
+def automatic_resource(item: Resource) -> bool:
+    """
+    自动检索仅接受无须人工干预的明确结果，兼容尚未声明匹配等级的来源。
+    """
+    return not (item.view_only or item.match_warning or item.episode_choices) and item.match_level in (None, "high")
+
+
+def _project(
+    source: RegisteredSource, request: SearchRequest, item: Resource, available: set[str], *, expandable: bool,
+) -> Resource:
+    """
+    注册身份、交付与作者展开能力均由宿主决定，不能信任来源自报的权限。
+    """
+    selected = select_episode(item, item.episode_choices[:1])
+    return item.model_copy(update={
+        "source_name": source.source_name,
+        "registration_id": source.registration_id,
+        "can_download": item.type_id in available and selected is not None and resource_selection(selected) is not None,
+        "can_expand": bool(
+            expandable and item.can_expand and item.author_id and item.season is not None
+            and request.media_type == MediaType.TV.value and request.media_source == MediaSource.TMDB.value
+            and len(item.resource_id) <= 256 and inspect.iscoroutinefunction(getattr(source.source, "search_author", None))
+        ),
+    })
+
+
+async def _source_items(
+    source: RegisteredSource, request: SearchRequest, subscription: bool, author_id: Optional[str],
+) -> Sequence[object]:
+    """
+    三种入口互斥，作者与订阅的专用检索均不回退到普通搜索。
+    """
+    if subscription:
+        method = getattr(source.source, "search_subscription", None)
+        if not inspect.iscoroutinefunction(method):
+            return []
+        items = await method(request)
+    elif author_id is not None:
+        method = getattr(source.source, "search_author", None)
+        if not inspect.iscoroutinefunction(method):
+            raise ValueError("来源未启用作者查询")
+        items = await method(request, author_id)
+    else:
+        items = await source.source.search(request)
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        raise ValueError("来源未返回候选序列")
+    return list(islice(items, _MAX_AUTHOR_ITEMS)) if author_id is not None else items
+
+
 async def _search_source(
     registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, limit: asyncio.Semaphore,
-    *, subscription: bool,
+    *, subscription: bool, author_id: Optional[str] = None,
 ) -> list[Resource]:
     """
     在请求的并发与时间限制内调用一个来源；等待名额期间被停用的实例不能再调用。
@@ -237,33 +374,26 @@ async def _search_source(
             if not registry.is_current(source):
                 return []
             with bind_plugin_instance(source.plugin_id):
-                if subscription:
-                    method = getattr(source.source, "search_subscription", None)
-                    if not inspect.iscoroutinefunction(method):
-                        return []
-                    items = await method(request)
-                else:
-                    items = await source.source.search(request)
+                items = await _source_items(source, request, subscription, author_id)
                 # 插件可能捕获取消后自行返回；逾期或已卸载的实例不再执行其属性校验器。
                 if deadline.expired():
                     raise TimeoutError
                 if not registry.is_current(source):
                     return []
-                if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-                    raise ValueError("来源未返回候选序列")
                 candidates = [candidate for item in items if (candidate := _validate(source, request, item))]
+                if subscription:
+                    candidates = [item for item in candidates if automatic_resource(item)]
+                if author_id is not None:
+                    candidates = [item for item in candidates if item.author_id == author_id]
                 available = _downloadable_types(registry, source, request, candidates)
-                # 始终覆盖插件自报的注册批次和下载能力。最终合并前还要复查注册是否仍有效。
-                return [
-                    item.model_copy(update={
-                        "source_name": source.source_name,
-                        "registration_id": source.registration_id,
-                        "can_download": (
-                            item.type_id in available and resource_selection(item) is not None
-                        ),
-                    })
-                    for item in candidates
-                ]
+            if not subscription:
+                candidates = await _manual_choices(request, candidates, deadline.when())
+                if not registry.is_current(source):
+                    return []
+            if deadline.expired():
+                raise TimeoutError
+            return [_project(source, request, item, available, expandable=not subscription and author_id is None)
+                    for item in candidates]
     # 单个来源超时或失败不取消其它来源，调用方的取消仍向上传播。
     except Exception as error:  # noqa: BLE001
         logger.warning(f"资源来源 {source.source_id} 检索失败：{type(error).__name__}")
@@ -319,7 +449,7 @@ async def search_subscription_resources(
     if not request or request.media_source != MediaSource.TMDB.value:
         return []
     items = await _search(registry, request, subscription=True)
-    return [item for item in items if item.can_download and not item.match_warning]
+    return [item for item in items if item.can_download]
 
 
 async def _search(
@@ -350,3 +480,140 @@ async def _search(
         for item in batch:
             unique.setdefault((item.type_id, item.source_id, item.resource_id, item.season, item.episodes), item)
     return list(unique.values())
+
+
+def _author_group(item: Resource, anchor: "SearchAuthorRequest") -> bool:
+    """
+    只按真实作者与来源归组。列表可跨作者收录，不作为作者身份或查询参数。
+    """
+    return (
+        item.registration_id == anchor.registration_id and item.source_id == anchor.source_id
+        and item.media_source == anchor.media_source and item.media_id == anchor.media_id
+        and item.media_type == anchor.media_type and item.season == anchor.season
+        and item.author_id == anchor.author_id
+    )
+
+
+def _author_anchor(
+    context: "SearchLastContextData", anchor: "SearchAuthorRequest",
+) -> Optional[tuple["SearchContext", SearchRequest]]:
+    """
+    复原本次检索的媒体、季与单集意图，不允许从标题、指定站点或其他用户的历史发起查询。
+    """
+    from app.schemas.context import Context as SearchContext
+    from app.schemas.context import MediaInfo as SearchMedia
+
+    params = context.params
+    if (
+        params.get("result_type") != "torrent" or params.get("sites") or params.get("keyword")
+        or params.get("media_source") != anchor.media_source or params.get("media_id") != anchor.media_id
+        or params.get("type") not in ("", anchor.media_type)
+        or params.get("season") not in ("", None, str(anchor.season))
+    ):
+        return None
+    row = next((
+        entry for entry in context.results if isinstance(entry, SearchContext) and entry.resource
+        and entry.resource.can_expand and _author_group(entry.resource, anchor)
+        and entry.resource.type_id == anchor.type_id and entry.resource.resource_id == anchor.resource_id
+    ), None)
+    if (
+        not row or row.torrent_info or not row.media_info_is_target or row.resource_source != "search"
+        or not isinstance(row.media_info, SearchMedia) or not row.resource
+        or row.media_info.media_source != anchor.media_source or row.media_info.media_id != anchor.media_id
+        or row.media_info.type != anchor.media_type or row.media_info.episode_group
+    ):
+        return None
+    media = MediaInfo()
+    media.from_dict(row.media_info.model_dump())
+    episode = params.get("episode")
+    request = _request(media, anchor.season, False, (int(str(episode)),) if episode else ())
+    return (row, request) if request and _matches(request, row.resource) else None
+
+
+def _merge_author(
+    context: "SearchLastContextData", anchor: "SearchAuthorRequest", row: "SearchContext", items: list[Resource],
+) -> list["SearchContext"]:
+    """
+    不改变已有版本和可交付范围。成功扩展后关闭同一组全部入口，空结果也不重复请求。
+    """
+    from app.schemas.context import Context as SearchContext
+
+    known: dict[str, SearchContext] = {}
+    next_order = 0
+    for cached in context.results:
+        if not isinstance(cached, SearchContext) or not (item := cached.resource):
+            continue
+        if _author_group(item, anchor):
+            cached.resource = item.model_copy(update={"can_expand": False})
+        if item.source_id == anchor.source_id:
+            next_order = max(next_order, (item.source_order or 0) + 1)
+            if item.type_id == anchor.type_id:
+                known[item.resource_id] = cached
+    changed: dict[str, SearchContext] = {}
+    # 追加版本时保留来源内相对顺序，列表重叠只补充收录关系，不扩大旧候选权限。
+    for item in sorted(items, key=lambda value: value.source_order or 0):
+        if item.type_id != anchor.type_id or not _author_group(item, anchor):
+            continue
+        entry = known.get(item.resource_id)
+        if entry is not None:
+            current = entry.resource
+            if not current or not _author_group(current, anchor):
+                continue
+            lists = {group.id: group for group in current.playlists}
+            for group in item.playlists:
+                if len(lists) < 20:
+                    lists.setdefault(group.id, group)
+            playlists = tuple(lists.values())
+            if playlists == current.playlists:
+                continue
+            entry.resource = current.model_copy(update={"playlists": playlists})
+        else:
+            extra = item.model_copy(update={"source_order": next_order})
+            next_order += 1
+            entry = row.model_copy(update={"resource": extra})
+            known[item.resource_id] = entry
+            context.results.append(entry)
+        changed[item.resource_id] = entry
+    return list(changed.values())
+
+
+async def expand_author(
+    owner: _SearchOwnerBase, user_id: int, anchor: "SearchAuthorRequest",
+) -> Optional[list["SearchContext"]]:
+    """
+    仅为本人最新的电视剧搜索追加同作者的公开候选。来源失败或快照更新时保留已有记录。
+
+    :param owner: 提供当前来源注册表和用户搜索缓存的搜索链
+    :param user_id: 已通过搜索权限检查的真实账号
+    :param anchor: 最近结果中一条可展开记录的身份
+    :return: 新增或补充列表归属的候选，空列表表示无更新，失效或失败返回空值
+    """
+    with _author_guard:
+        if user_id <= 0 or user_id in _active_authors or len(_active_authors) >= _MAX_ACTIVE_SOURCES:
+            return None
+        _active_authors.add(user_id)
+    try:
+        state = owner._search_state()
+        context, revision = await state.async_context_version(user_id)
+        if not revision or not (resolved := _author_anchor(context, anchor)):
+            return None
+        row, request = resolved
+        registry = owner.pluginmanager.resource_registry
+        source = next((item for item in registry.source_snapshot()
+                       if item.source_id == anchor.source_id and item.registration_id == anchor.registration_id), None)
+        if not source or anchor.type_id not in source.types:
+            return None
+        items = await _search_source(
+            registry, source, request, asyncio.Semaphore(1), subscription=False, author_id=anchor.author_id,
+        )
+        changed = _merge_author(context, anchor, row, items)
+        saved = await state.async_save_context(
+            user_id, context, expected=revision, current=lambda: registry.is_current(source),
+        )
+        return changed if saved else None
+    except Exception as error:  # noqa: BLE001
+        logger.debug(f"作者查询未完成：{type(error).__name__}")
+        return None
+    finally:
+        with _author_guard:
+            _active_authors.discard(user_id)

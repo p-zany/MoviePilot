@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 89
+version: 90
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -645,7 +645,8 @@ token exchange downloads retain their existing credential rules.
 
 - To find one episode via `search.torrents`, send `mtype=tv`, `season` (including
   0 for specials), and a positive `episode`. Surface any `resource.match_warning`
-  for manual review. Never confirm a match on the user's behalf.
+  for manual review. Never confirm a match on the user's behalf. Author expansion
+  and episode selection from `episode_choices` are Web-only.
 - Search results may include a `resource` object. Keep versions distinct by
   `type_id`, `source_id`, and `resource_id`. The optional `source_name`, `page_url`,
   and `thumbnail_url` are for display only. When `torrent_info` is absent,

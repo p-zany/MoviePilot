@@ -407,12 +407,25 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 - 扩展候选的 `source_name` 是注册时保存的来源名称，缺省可显示 `source_id`。按 `source_id` 筛选，同名来源仍分开处理。
   `page_url` 和 `thumbnail_url` 分别指向公开原始页面和缩略图，两者均可缺省。只使用返回的[公开 HTTPS 链接](rfcs/0001-resource-providers.md#来源和候选的展示信息)。
   这三个字段都不随下载请求提交。普通、流式、分页和本人最近搜索上下文共用这一表示。
-- `resource.match_warning` 是来源提供的核对提示。带提示的 `season`、`episodes` 表示建议入库的目标，
-  应先核对原始页面。没有明确集号时只能查看，不能由客户端补填或改写目标。
+- `match_level` 为 `high`、`possible` 或 `low`，表示匹配程度。按来源顺序浏览时使用来源内的 `source_order`。
+  同剧同季按来源和 `author_id` 区分视频发布者，可展示 `author_name`、`author_url`。缺失稳定作者编号的条目单列。
+  `playlists` 包含收录视频的公开列表，每项提供 `id`、`title` 和可选的 `page_url`。列表可以收录不同作者的作品。
+- `resource.match_warning` 是来源提供的核对提示，电影和单集都应先核对原始页面。已明确的 `season`、`episodes` 不得修改。
+  未识别集号时，仅允许用户从非空的 `episode_choices` 中选择一个集号。标记 `view_only` 的候选只能查看。
 - 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示电影或单集的入库操作。
   字段缺省或为 `false` 时只展示候选。该提示反映检索时的能力，不能代替提交时的权限和来源核验。
 - 内置 `bt.torrent` 候选保留原有 `torrent_info`。在线视频等扩展候选的 `torrent_info` 为空，
   不可送入种子下载接口。检索返回的对象不授予下载权限。
+
+### 按发布者展开剧集候选
+
+Web 端使用原有搜索权限调用 `POST /api/v1/search/resource/author`。仅限本人最近详情搜索中 `can_expand=true` 的剧集候选。
+请求体只传该条记录的 `media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id`、`author_id` 和 `registration_id`。
+宿主恢复原始检索条件，保持指定单集限制。每个账号同时只能进行一次展开。
+
+`success=true` 时，`data` 为新增或补充列表归属的候选上下文数组。按原视频身份合并，重复视频只更新 `playlists`，不替换已有目标和交付权限。
+成功后关闭本组的展开入口，空数组也表示本组查询结束。失败保留已有候选。搜索被替换或来源重载后须使用新搜索结果。
+该接口和下方的下载接口均未新增 Agent 操作。
 
 ### 电影与单集资源下载
 
@@ -424,7 +437,7 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 | `media_source`、`media_type`、`media_id` | `themoviedb`、`电影` 或 `电视剧`、对应的 TMDb 编号 |
 | `season`、`episodes` | 电视剧的非负整数季号和仅含一个正整数的数组，如 `0` 与 `[2]` 表示特别篇第 2 集 |
 
-仅当单集候选带 `match_warning` 时，用户核对后还须提交 `"confirm_match": true`。
+仅当电影或单集候选带 `match_warning` 时，用户核对后还须提交 `"confirm_match": true`。
 普通候选省略此字段。服务端要求确认状态与最近快照一致，提示和确认字段不参与交付编号计算。
 
 不要提交路径、链接、下载器、资源属性、注册批次或自选的请求号。宿主从当前账号的快照复核身份和来源。搜索被替换、来源停用或重载后须重新搜索。旧的种子下载入口和权限不变。

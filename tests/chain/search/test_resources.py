@@ -492,3 +492,105 @@ async def test_single_episode_search_keeps_only_target_or_readonly_warning() -> 
     assert not readonly.can_download and not readonly.episodes and readonly.match_warning
     source.search_subscription = AsyncMock(return_value=items)
     assert await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry) == [exact]
+
+
+@pytest.mark.asyncio
+async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_subscription(monkeypatch):
+    """
+    来源不能构造不存在的分集，也不能在选择一集时增加范围。TMDb 失败时仍可浏览，订阅保持严选。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    unknown = _video().model_copy(update={
+        "media_type": "电视剧", "season": 0, "episode_choices": (1, 2, 3, 5),
+        "match_warning": "未知集号", "match_level": "possible", "can_expand": True, "author_id": "a",
+    })
+    conflict = unknown.model_copy(update={"resource_id": "conflict", "view_only": True, "episodes": (4,)})
+    source = _source("first", unknown, conflict)
+    source.search_subscription = AsyncMock(return_value=[unknown, conflict])
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    fetch = AsyncMock(return_value=[SimpleNamespace(episode_number=n, season_number=0) for n in (2, 5)])
+    monkeypatch.setattr(resources, "TmdbChain", lambda: SimpleNamespace(async_tmdb_episodes=fetch))
+    assert not await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry)
+    fetch.assert_not_awaited()
+    selected, read = await resources.search_resources(media, season=0, episodes=(2,), registry=registry)
+    assert selected.episode_choices == (2,) and selected.can_download and not selected.can_expand
+    assert read.view_only and not read.can_download and not read.episode_choices
+    fetch.assert_awaited_once_with(tmdbid=123, season=0)
+    source.search_author = AsyncMock()
+    selected, _ = await resources.search_resources(media, registry=registry)
+    assert selected.episode_choices == (2, 5) and selected.can_expand
+    fetch.return_value *= 2
+    selected, _ = await resources.search_resources(media, season=0, registry=registry)
+    assert selected.view_only and not selected.can_download and not selected.episode_choices
+    fetch.side_effect = TimeoutError()
+    selected, _ = await resources.search_resources(media, season=0, registry=registry)
+    assert selected.view_only and not selected.can_download and not selected.episode_choices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source_timeout", "choice_timeout"), [(2.0, 0.1), (0.3, 2.0)])
+async def test_manual_choices_share_source_budget_and_only_downgrade_unverified_seasons(
+    monkeypatch, source_timeout, choice_timeout,
+):
+    """
+    分集核验受总预算和来源剩余时间共同限制。超时后不再查下一季，已核实和明确的候选继续可用。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    explicit = _video().model_copy(update={"media_type": "电视剧", "season": 0, "episodes": (2,)})
+    unknown = [
+        explicit.model_copy(update={
+            "season": season, "resource_id": f"season-{season}", "episodes": (),
+            "episode_choices": (2,), "match_warning": "未知集号",
+        }) for season in range(3)
+    ]
+    source = _source("first", *unknown, explicit)
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+
+    async def episodes(*, tmdbid, season):
+        """
+        特别篇资料及时返回，下一季耗尽预算。
+        """
+        assert tmdbid == 123
+        if season:
+            await asyncio.sleep(5)
+        return [SimpleNamespace(season_number=season, episode_number=2)]
+
+    fetch = AsyncMock(side_effect=episodes)
+    monkeypatch.setattr(resources, "TmdbChain", lambda: SimpleNamespace(async_tmdb_episodes=fetch))
+    monkeypatch.setattr(resources, "_SOURCE_TIMEOUT_SECONDS", source_timeout)
+    monkeypatch.setattr(resources, "_CHOICE_TIMEOUT_SECONDS", choice_timeout)
+    first, slow, skipped, known = await resources.search_resources(media, registry=registry)
+    assert fetch.await_count == 2
+    assert first.can_download and first.episode_choices == (2,)
+    assert known.can_download and known.episodes == (2,)
+    assert all(item.view_only and not item.can_download and not item.episode_choices for item in (slow, skipped))
+
+
+@pytest.mark.asyncio
+async def test_manual_choices_recheck_registration_before_projection(monkeypatch):
+    """
+    等待分集资料时来源被撤销，不能再读取旧实例的作者能力或向用户返回其候选。
+    """
+    media = _movie()
+    media.type = MediaType.TV
+    unknown = _video().model_copy(update={
+        "media_type": "电视剧", "season": 0, "episode_choices": (2,), "match_warning": "未知集号",
+    })
+    registry = _registry(_source("first", unknown))
+
+    async def revoke(**_kwargs):
+        """
+        在异步核验边界模拟来源停用。
+        """
+        registry.remove("Demo")
+        return [SimpleNamespace(season_number=0, episode_number=2)]
+
+    project = Mock(wraps=resources._project)
+    monkeypatch.setattr(resources, "TmdbChain", lambda: SimpleNamespace(async_tmdb_episodes=revoke))
+    monkeypatch.setattr(resources, "_project", project)
+    assert not await resources.search_resources(media, registry=registry)
+    project.assert_not_called()

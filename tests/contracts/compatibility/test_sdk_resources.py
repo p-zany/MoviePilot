@@ -17,6 +17,7 @@ from app.sdk.resources import (
     AcquisitionStatus,
     Resource,
     ResourceCapabilities,
+    ResourcePlaylist,
     ResourceSchema,
     ResourceSource,
     ResourceType,
@@ -352,3 +353,25 @@ def test_attribute_serializer_cannot_change_candidate_shape() -> None:
     declared = ResourceType(type_id="video.clip", name="视频", attributes=InvalidAttributes)
     with pytest.raises(ValidationError):
         declared.validate_resource(Resource.model_validate(_CLIP))
+
+
+def test_resource_public_author_and_playlist_round_trip() -> None:
+    """
+    列表只记录收录关系。资源缓存允许安全公开链接，非法地址局部省略，元组和严格数值不放宽。
+    """
+    safe = "https://video.example.org/playlist?list=demo"
+    video = Resource(
+        **_CLIP, match_level="possible", match_warning="未知集号", season=0, episode_choices=(2, 4),
+        author_id="real", author_name="作者", source_order=0, author_url="https://video.example.org/channel/real",
+        playlists=[{"id": "public", "title": "收录", "page_url": safe},
+                   {"id": "other", "title": "其他", "page_url": f"{safe}&token=private"}],
+    )
+    restored = Resource.model_validate_json(video.model_dump_json())
+    assert restored == video and isinstance(restored.playlists[0], ResourcePlaylist)
+    assert restored.playlists[0].page_url == safe and restored.playlists[1].page_url is None
+    assert restored.author_id == "real" and restored.episode_choices == (2, 4)
+    for invalid in ({"author_id": " fake"}, {"source_order": -1}, {"match_level": "91%"},
+                    {"episode_choices": (False,)}, {"episode_choices": (0,)}, {"view_only": "true"},
+                    {"playlists": [restored.playlists[0]] * 21}):
+        with pytest.raises(ValidationError):
+            Resource(**_CLIP, **invalid)

@@ -398,6 +398,7 @@
     "无权删除该订阅": "You do not have permission to delete this subscription",
     "无效的订阅状态": "Invalid subscription status",
     "不支持的通知类型": "Unsupported notification type",
+    "未能展开作者资源，请重试或重新搜索": "Could not load more videos from this author. Retry or search again.",
     "季号必须是整数": "Season number must be an integer.",
     "单集搜索须指定电视剧、非负季号和正整数集号": "To search for an episode, select a TV series and enter a nonnegative season number and a positive episode number.",
     "不支持的媒体类型": "Unsupported media type",

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 
 from app.application.site.observation import report_site_search_outcome, report_site_search_page
 from app.chain.search import manual as manual_module
@@ -804,13 +805,15 @@ def resource_search(manual_owner, monkeypatch):
                 media_source=request.media_source, media_id=request.media_id, media_type=request.media_type,
                 season=request.season, episodes=request.episodes or ((1, 2) if request.season is not None else ()),
                 match_warning="季号待核对" if request.episodes and key == "first" else None,
+                author_name="频道", author_id=key, can_expand=True, source_order=2 if key == "first" else 3,
             )
             for key in ("first", "second", "first")
         ]
 
     registry = ResourceRegistry()
     source = SimpleNamespace(
-        source_id="sample.source", source_name="公开资料库", type_ids=("video.clip",), search=AsyncMock(side_effect=search),
+        source_id="sample.source", source_name="公开资料库", type_ids=("video.clip",),
+        search=AsyncMock(side_effect=search), search_author=AsyncMock(return_value=[]),
     )
     registry.replace("Sample", ResourceCapabilities(
         types=(ResourceType(type_id="video.clip", name="视频"),), sources=(source,),
@@ -940,6 +943,14 @@ async def test_exact_resource_only_result_round_trips_special_season(resource_se
     assert items[0]["resource"]["thumbnail_url"] == "https://cdn.example.org/first.jpg"
     assert "thumbnail_url" not in items[1]["resource"]
     assert not (await endpoint.search_latest_context(TokenPayload(sub=18))).data.results
+    source = owner.pluginmanager.resource_registry.source_snapshot()[0].source
+    anchor = _anchor(restored.results[0].resource)
+    assert await owner.search_resource_author(18, anchor) is None
+    assert await owner.search_resource_author(17, anchor) == []
+    expanded_request, author = source.search_author.await_args.args
+    assert author == "first" and expanded_request == request
+    assert await owner.search_resource_author(17, anchor) is None
+    source.search_author.assert_awaited_once()
 
 
 async def _empty_search_batches(**_params):
@@ -1022,3 +1033,172 @@ async def test_resource_page_distinguishes_empty_from_failure(resource_search, m
     assert {warning["code"] for warning in diagnostics["warnings"]} == codes
     assert "private" not in str(diagnostics)
     assert (await owner.async_last_search_context(17)).diagnostics.model_dump(mode="json") == diagnostics
+
+
+def _anchor(item):
+    """
+    模拟浏览器只回传作者展开所需的九项身份。
+    """
+    from app.schemas.search import SearchAuthorRequest
+
+    return SearchAuthorRequest.model_validate(item.model_dump(include=set(SearchAuthorRequest.model_fields)))
+
+
+@pytest_asyncio.fixture
+async def author_search(resource_search):
+    """
+    在当前用户缓存两位同名作者和跨作者的播放列表。第一位的候选仅供查看。
+    """
+    from app.domain.resources import Resource, ResourcePlaylist
+    from app.schemas.search import SearchLastContextData
+
+    owner, _ = resource_search
+    registration = owner.pluginmanager.resource_registry.source_snapshot()[0]
+    origin = Resource(
+        type_id="video.clip", source_id="sample.source", resource_id="one", title="原始视频",
+        media_source="themoviedb", media_id="7", media_type="电视剧", season=0, episodes=(2,),
+        author_id="a", author_name="同名作者", can_expand=True, source_order=1,
+        registration_id=registration.registration_id, view_only=True,
+        playlists=(ResourcePlaylist(id="both", title="跨作者列表"),),
+    )
+    other = origin.model_copy(update={"resource_id": "two", "author_id": "b", "source_order": 4})
+    context = SearchLastContextData.model_validate({
+        "params": {"type": "电视剧", "media_source": "themoviedb", "media_id": "7", "result_type": "torrent",
+                   "season": "0", "episode": "2"},
+        "results": [
+            {"resource": item.model_dump(mode="json"), "resource_source": "search", "media_info_is_target": True,
+             "media_info": {"title": "剧名", "media_source": "themoviedb", "type": "电视剧", "media_id": "7"}}
+            for item in (origin, other)
+        ],
+    })
+    await owner.async_save_search_context(17, context)
+    return owner, registration.source.search_author, origin, context
+
+
+@pytest.mark.asyncio
+async def test_author_limits_scope_preserves_duplicate_authorization_and_updates_playlists(author_search):
+    """
+    只在同季同作者内补充列表归属。保留跨作者列表和旧候选权限，拒绝重写原视频或越界。
+    """
+    from app.domain.resources import ResourcePlaylist
+
+    owner, expand, original, _ = author_search
+    anchor = _anchor(original)
+    for update in ({"season": 1}, {"resource_id": "two"}, {"author_id": "b"}, {"registration_id": "old"}):
+        assert await owner.search_resource_author(17, anchor.model_copy(update=update)) is None
+    expand.assert_not_awaited()
+    entry = original.model_copy(update={
+        "view_only": False, "title": "不能重写", "source_order": 0,
+        "playlists": (ResourcePlaylist(id="extra", title="补充列表"),),
+    })
+    fresh = entry.model_copy(update={"resource_id": "fresh", "source_order": 1})
+    expand.return_value = [
+        entry, entry, fresh, fresh, fresh.model_copy(update={"resource_id": "stolen", "author_id": "b"}),
+        fresh.model_copy(update={"resource_id": "two"}),
+        fresh.model_copy(update={"resource_id": "other-season", "season": 1}),
+        fresh.model_copy(update={"resource_id": "other-episode", "episodes": (1,)}),
+        fresh.model_copy(update={"resource_id": "other-show", "media_id": "8"}),
+    ]
+    changed = await owner.search_resource_author(17, anchor)
+    assert [row.resource.resource_id for row in changed] == ["one", "fresh"]
+    latest = await owner.async_last_search_context(17)
+    first, second, added = (row.resource for row in latest.results)
+    assert [group.id for group in first.playlists] == ["both", "extra"]
+    assert first.view_only and first.title == original.title and not first.can_expand
+    assert second.can_expand and second.author_id == "b" and second.playlists == original.playlists
+    assert not added.can_expand and added.source_order == 5 and added.registration_id == anchor.registration_id
+    assert await owner.search_resource_author(17, anchor) is None
+    expand.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_author_new_search_even_with_same_contents_wins_and_prevents_concurrent_queries(author_search):
+    """
+    来源查询中不持有发布锁，同一用户的在途请求被限制，完全相同的新搜索也令旧扩展失效。
+    """
+    owner, expand, original, context = author_search
+    anchor = _anchor(original)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def delayed(*_args):
+        """
+        等新快照发布后模拟旧来源返回新版本。
+        """
+        started.set()
+        await finish.wait()
+        return [original.model_copy(update={"resource_id": "late"})]
+
+    expand.side_effect = delayed
+    pending = asyncio.create_task(owner.search_resource_author(17, anchor))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert await owner.search_resource_author(17, anchor) is None
+        await owner.async_save_search_context(17, context)
+    finally:
+        finish.set()
+    assert await pending is None
+    assert await owner.async_last_search_context(17) == context
+    expand.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_author_failure_and_reload_leave_original_snapshot_untouched(author_search, monkeypatch):
+    """
+    超时、取消、来源异常及重载都不消耗原有入口，不提交不完整的扩展结果。
+    """
+    from app.chain.search import resources
+
+    owner, expand, original, context = author_search
+    anchor = _anchor(original)
+    expand.side_effect = RuntimeError("private")
+    assert await owner.search_resource_author(17, anchor) is None
+    expand.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await owner.search_resource_author(17, anchor)
+
+    async def delayed(*_args):
+        """
+        模拟来源未在预定时间内返回。
+        """
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(resources, "_SOURCE_TIMEOUT_SECONDS", 0.01)
+    expand.side_effect = delayed
+    assert await owner.search_resource_author(17, anchor) is None
+    registry = owner.pluginmanager.resource_registry
+
+    async def deactivate(*_args):
+        """
+        在作者展开过程中令其注册失效。
+        """
+        registry.remove("Sample")
+        return [original.model_copy(update={"resource_id": "late"})]
+
+    expand.side_effect = deactivate
+    assert await owner.search_resource_author(17, anchor) is None
+    assert await owner.async_last_search_context(17) == context
+    assert not registry.source_snapshot()
+
+
+@pytest.mark.asyncio
+async def test_author_expansion_keeps_original_search_scope_and_bounded_response(author_search):
+    """
+    站点限定不允许绕行到作者查询，恢复有效快照后也只处理前一百条返回值。
+    """
+    owner, expand, original, context = author_search
+    anchor = _anchor(original)
+    context.params["sites"] = "1"
+    await owner.async_save_search_context(17, context)
+    assert await owner.search_resource_author(17, anchor) is None
+    expand.assert_not_awaited()
+    context.params["sites"] = ""
+    await owner.async_save_search_context(17, context)
+    expand.return_value = [
+        original.model_copy(update={"source_order": 101 - i, "resource_id": f"clip-{i}"}) for i in range(101)
+    ]
+    changed = await owner.search_resource_author(17, anchor)
+    assert len(changed) == 100
+    assert changed[0].resource.resource_id == "clip-99" and changed[-1].resource.resource_id == "clip-0"
+    assert [row.resource.source_order for row in changed] == list(range(5, 105))
+    assert len((await owner.async_last_search_context(17)).results) == 102
