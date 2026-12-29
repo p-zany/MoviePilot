@@ -410,6 +410,7 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 - `match_level` 为 `high`、`possible` 或 `low`，表示匹配程度。按来源顺序浏览时使用来源内的 `source_order`。
   同剧同季按来源和 `author_id` 区分视频发布者，可展示 `author_name`、`author_url`。缺失稳定作者编号的条目单列。
   `playlists` 包含收录视频的公开列表，每项提供 `id`、`title` 和可选的 `page_url`。列表可以收录不同作者的作品。
+- `season_episode_count` 是来源提供的全季集数，仅用于展示，未知时省略。集号可以不连续，选集以宿主核准的范围为准。
 - `resource.match_warning` 是来源提供的核对提示，电影和单集都应先核对原始页面。已明确的 `season`、`episodes` 不得修改。
   未识别集号时，仅允许用户从非空的 `episode_choices` 中选择一个集号。标记 `view_only` 的候选只能查看。
 - 对于扩展候选，仅当 `resource.can_download` 为 `true` 且用户是网页登录的管理员时，前端才可展示电影或单集的入库操作。
@@ -421,10 +422,10 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 
 Web 端使用原有搜索权限调用 `POST /api/v1/search/resource/author`。仅限本人最近详情搜索中 `can_expand=true` 的剧集候选。
 请求体只传该条记录的 `media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id`、`author_id` 和 `registration_id`。
-宿主恢复原始检索条件，保持指定单集限制。每个账号同时只能进行一次展开。
+宿主恢复原始检索条件，保持指定单集限制。每个账号同时只能发起一次频道查询。
 
 `success=true` 时，`data` 为新增或补充列表归属的候选上下文数组。按原视频身份合并，重复视频只更新 `playlists`，不替换已有目标和交付权限。
-成功后关闭本组的展开入口，空数组也表示本组查询结束。失败保留已有候选。搜索被替换或来源重载后须使用新搜索结果。
+成功后关闭本组的频道查询入口，空数组也表示本组查询结束。展开已加载的视频无需调用此接口。失败保留已有候选。搜索被替换或来源重载后须使用新搜索结果。
 该接口和下方的下载接口均未新增 Agent 操作。
 
 ### 电影与单集资源下载

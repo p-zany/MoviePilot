@@ -540,6 +540,7 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     movie.row.media_info.type = "电视剧"
     candidate = movie.row.resource.model_copy(update={
         "media_type": "电视剧", "season": 0, "episode_choices": (2, 5), "match_warning": "集号未知",
+        "season_episode_count": 32,
     })
     movie.row.resource = candidate
     assert await _submit(selection.model_copy(update={"episodes": (3,)})) is None
@@ -555,6 +556,8 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     delivered = await _submit(selection)
     request = movie.provider.acquire.await_args.args[0]
     assert delivered and request.resource.episodes == (2,) and not request.resource.episode_choices
+    assert "season_episode_count" not in request.resource.model_dump()
+    assert movie.row.resource.season_episode_count == 32
     assert movie.row.resource.episodes == () and movie.row.resource.episode_choices == (2, 5)
     movie.row.resource = candidate.model_copy(update={"episode_choices": (), "episodes": (2,)})
     assert await _submit(selection) == delivered

@@ -262,7 +262,7 @@ async def _acquire(
         update={
             "source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None,
             "match_level": None, "author_id": None, "author_name": None, "author_url": None,
-            "source_order": None, "playlists": (), "can_expand": False,
+            "source_order": None, "playlists": (), "can_expand": False, "season_episode_count": None,
         },
     )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()

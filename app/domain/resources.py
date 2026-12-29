@@ -201,6 +201,10 @@ class Resource(_MediaSelection):
     view_only: bool = Field(
         default=False, exclude_if=lambda value: not value, description="来源限制为只读，人工确认也不能交付",
     )
+    season_episode_count: Optional[PositiveInt] = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="来源提供的该季分集总数，仅供展示，未知时省略，不限定可选集号",
+    )
     episode_choices: tuple[PositiveInt, ...] = Field(
         default=(), max_length=1000, exclude_if=lambda value: not value,
         description="仅在单集未知时可供人工选择的本季真实集号，由宿主复核范围",

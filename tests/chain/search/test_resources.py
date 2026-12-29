@@ -502,7 +502,7 @@ async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_su
     media = _movie()
     media.type = MediaType.TV
     unknown = _video().model_copy(update={
-        "media_type": "电视剧", "season": 0, "episode_choices": (1, 2, 3, 5),
+        "media_type": "电视剧", "season": 0, "season_episode_count": 2, "episode_choices": (1, 2, 3, 5),
         "match_warning": "未知集号", "match_level": "possible", "can_expand": True, "author_id": "a",
     })
     conflict = unknown.model_copy(update={"resource_id": "conflict", "view_only": True, "episodes": (4,)})
@@ -515,11 +515,13 @@ async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_su
     assert not await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry)
     fetch.assert_not_awaited()
     selected, read = await resources.search_resources(media, season=0, episodes=(2,), registry=registry)
+    assert selected.season_episode_count == 2
     assert selected.episode_choices == (2,) and selected.can_download and not selected.can_expand
     assert read.view_only and not read.can_download and not read.episode_choices
     fetch.assert_awaited_once_with(tmdbid=123, season=0)
     source.search_author = AsyncMock()
     selected, _ = await resources.search_resources(media, registry=registry)
+    # 两集的编号可以是 2 和 5，不能用总数推断合法集号。
     assert selected.episode_choices == (2, 5) and selected.can_expand
     fetch.return_value *= 2
     selected, _ = await resources.search_resources(media, season=0, registry=registry)
