@@ -10,9 +10,12 @@ Resource capability models and protocols belong to `app/domain/resources.py`.
 `app/sdk/resources.py` only re-exports the public contract. The plugin runtime
 owns declaration validation, registration and removal. The search chain in
 `app/chain/search/resources.py` projects built-in BT candidates and dispatches
-requests to active sources. The download chain owns staged resource dispatch in
+requests to active sources. Sources own their grouping and pagination policy.
+`app/chain/search/season.py` verifies native season metadata and exposes immutable
+projections through the SDK. The download chain owns staged resource dispatch in
 `app/chain/download/acquisition.py` and verifies files, transfers and history in
-`app/chain/download/delivery.py`. Manual and subscription requests share these checks.
+`app/chain/download/delivery.py`. Both import `app.chain.download.strm` directly
+for the sole supported file format. Manual and subscription requests share these checks.
 The subscription chain in `app/chain/subscribe/resources.py` selects eligible missing
 episodes and movies after the site scan and records verified deliveries only.
 The startup composition root injects the transfer command through `ChainRuntimeContext`

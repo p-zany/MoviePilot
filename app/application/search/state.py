@@ -167,6 +167,8 @@ class SearchStateService:
         key = f"{self._params_key}_context_{user_id}"
         revision = uuid4().hex
         payload = {**context.model_dump(mode="json"), "_revision": revision}
+        if context.retired_groups:
+            payload["retired_groups"] = [list(group) for group in context.retired_groups]
         async with async_cache_mutation(f"search-context-{user_id % 64}"):
             if expected is not None:
                 cached = await self._async_load_cache(key)

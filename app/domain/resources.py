@@ -13,7 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 from app.schemas.common import JsonData
 
 # 标识插件声明所依赖的资源契约版本，与宿主及插件发行版本独立。
-RESOURCE_EXTENSION_API_VERSION: Final[int] = 1
+RESOURCE_EXTENSION_API_VERSION: Final[int] = 2
 # 宿主已保留的种子类型及检索来源，插件声明不得覆盖。
 BUILTIN_BT_TYPE_ID: Final = "bt.torrent"
 BUILTIN_BT_SOURCE_ID: Final = "builtin.bt"
@@ -164,24 +164,61 @@ class SubscriptionGroup(_Contract):
     plugin_id: _Text = Field(description="已注册的插件实例标识")
     source_id: _Identifier = Field(description="稳定的检索来源标识")
     type_id: _Identifier = Field(description="来源下的单集资源类型")
-    kind: Literal["author", "playlist"] = Field(description="用户确认的频道或播放列表")
-    group_id: _Text = Field(max_length=128, description="该来源中的稳定分组编号")
+    scope_id: _Text = Field(max_length=128, description="由来源定义且跨注册保持稳定的订阅范围")
     title: _Text = Field(max_length=256, description="来自检索快照的分组名称")
 
 
-class ResourcePlaylist(_Contract):
+class ResourceGroup(_Contract):
     """
-    候选所属的公开播放列表。列表只表示收录关系，不能替代视频作者身份。
+    来源声明的分组成员身份。展示分组局限于本次搜索，长期订阅只认独立的稳定范围。
     """
 
-    id: _Text = Field(max_length=128, description="来源内稳定的列表编号")
-    title: _Text = Field(max_length=256, description="公开列表标题")
+    id: _Text = Field(max_length=128, description="本次检索中同源同类型同剧季的分组标识")
+    title: _Text = Field(max_length=256, description="分组展示标题")
+    label: _Text = Field(max_length=64, description="来源声明的分组名称")
     page_url: _DisplayUrl = Field(
-        default=None, exclude_if=lambda value: value is None, description="公开列表页，地址不合规时省略",
+        default=None, exclude_if=lambda value: value is None, description="公开分组页面，地址不合规时省略",
     )
-    can_expand: bool = Field(
-        default=False, exclude_if=lambda value: not value, description="可继续读取本列表的剧集候选，须经宿主复核",
+    link_label: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None, description="访问公开分组页的提示",
     )
+    expand_label: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None, description="可继续补查时的操作提示",
+    )
+    visible: bool = Field(default=True, description="是否显示此组，隐藏成员只提供归属证明")
+    can_batch: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="允许从此组预览并批量选集，逐集另行鉴权",
+    )
+    scope_id: Optional[_Text] = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None, description="支持管理订阅的稳定范围",
+    )
+    can_subscribe: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="允许用户核对并绑定此范围",
+    )
+
+
+class ResourceEpisode(_Contract):
+    """
+    宿主核实的原始分集元数据。片长未知时用零表示。
+    """
+
+    number: PositiveInt = Field(le=9999, description="本季真实集号")
+    title: str = Field(description="分集名，未知时使用集号")
+    air_date: str = Field(default="", description="首播日期，未知时为空")
+    runtime: int = Field(default=0, ge=0, description="分集时长，单位分钟")
+
+
+class ResourceSeason(_Contract):
+    """
+    一季的原始分集和检索所需的剧集资料，不包含宿主内部媒体对象。
+    """
+
+    title: _Text = Field(description="剧名")
+    aliases: tuple[str, ...] = Field(default=(), description="去重后的其他剧名")
+    episodes: tuple[ResourceEpisode, ...] = Field(min_length=1, description="按实际集号递增的分集资料")
+    year: Optional[int] = Field(default=None, description="全剧首播年份")
+    lead: str = Field(default="", description="第一位演员姓名，未知时为空")
+    season_year: Optional[int] = Field(default=None, description="本季首播年份")
 
 
 class Resource(_MediaSelection):
@@ -201,18 +238,15 @@ class Resource(_MediaSelection):
     source_order: Optional[int] = Field(
         default=None, ge=0, exclude_if=lambda value: value is None, description="候选在当前来源内的原始顺序",
     )
-    author_id: Optional[_Text] = Field(
-        default=None, max_length=128, exclude_if=lambda value: value is None, description="实际发布作者的来源内稳定编号",
+    byline: Optional[_Text] = Field(
+        default=None, max_length=256, exclude_if=lambda value: value is None, description="来源提供的公开署名",
     )
-    author_name: Optional[_Text] = Field(
-        default=None, max_length=128, exclude_if=lambda value: value is None, description="视频发布作者的公开名称",
+    byline_verified: bool = Field(
+        default=False, exclude_if=lambda value: not value, description="来源确认该署名已经核验",
     )
-    author_url: _DisplayUrl = Field(
-        default=None, exclude_if=lambda value: value is None, description="作者公开主页，地址不合规时省略",
-    )
-    playlists: tuple[ResourcePlaylist, ...] = Field(
-        default=(), strict=False, max_length=20, exclude_if=lambda value: not value,
-        description="收录该候选的公开列表，不作为作者、季集或权限依据",
+    groups: tuple[ResourceGroup, ...] = Field(
+        default=(), strict=False, max_length=32, exclude_if=lambda value: not value,
+        description="来源声明的分组，允许多属，隐藏分组不提供操作入口",
     )
     view_only: bool = Field(
         default=False, exclude_if=lambda value: not value, description="来源限制为只读，人工确认也不能交付",
@@ -229,15 +263,9 @@ class Resource(_MediaSelection):
         default=(), max_length=1000, exclude_if=lambda value: not value,
         description="来源已核实入库的本季集号，仅供预览",
     )
-    can_subscribe: bool = Field(
-        default=False, exclude_if=lambda value: not value, description="来源允许用户另行确认本季分组订阅",
-    )
     episode_choices: tuple[PositiveInt, ...] = Field(
         default=(), max_length=1000, exclude_if=lambda value: not value,
         description="仅在单集未知时可供人工选择的本季真实集号，由宿主复核范围",
-    )
-    can_expand: bool = Field(
-        default=False, exclude_if=lambda value: not value, description="可继续查询同剧同季同作者的候选，须经宿主复核",
     )
     match_warning: Optional[_Text] = Field(
         default=None, max_length=128, exclude_if=lambda value: value is None,
@@ -266,6 +294,24 @@ class Resource(_MediaSelection):
         default=False, exclude_if=lambda value: not value,
         description="检索时宿主可为该候选提供电影或单集下载入口，仅作展示，不代表用户有权下载",
     )
+
+    @model_validator(mode="after")
+    def _distinct_groups(self) -> Self:
+        """
+        同一候选不能以重复标识提供相互冲突的分组操作。
+        """
+        if len({group.id for group in self.groups}) != len(self.groups):
+            raise ValueError("候选分组不能重复")
+        return self
+
+
+class ResourceExpansion(_Contract):
+    """
+    一次来源补查的成员及目标组是否还有后续结果。已有候选的分组必须完整提供。
+    """
+
+    items: tuple[Resource, ...] = Field(description="新增或需要替换分组的候选")
+    has_more: bool = Field(default=False, description="本组是否可以继续补查")
 
 
 class ResourceType(_Contract):
@@ -356,13 +402,10 @@ class ResourceSource(Protocol):
     搜索源异步检索资源，仅提供候选，不写入媒体库。
 
     可额外声明字符串属性 ``source_name`` 作为公开名称，宿主在注册时读取，缺省时使用来源标识。
-    可选的异步方法 ``search_author(request, author_id)`` 只检索本次目标季中该发布作者的候选。
-    可选的异步方法 ``search_playlist(request, playlist_id, known_ids)`` 只补充指定列表中尚未收录的候选。
-    ``known_ids`` 为本次快照中该列表已有资源编号的元组。列表还有未读取的候选时在返回的列表上标记可继续。
-    可额外实现同签名的异步方法 ``search_subscription``，只返回适合自动交付的明确匹配结果。
-    未实现时不参与订阅，手动检索不会因此触发自动获取。
-    可额外实现异步方法 ``search_group_subscription(request, kind, group_id)``。请求范围是指定季的本轮缺集。
-    kind 为 author 或 playlist，返回的每条候选都要携带真实发布者或列表成员关系，不得回退到其他范围。
+    可选的异步方法 ``expand_group(request, group_id, known)`` 负责分组补查，返回 ResourceExpansion。
+    known 包含本次同剧季、同来源、同类型的全部候选副本，返回项均须声明目标组。
+    可额外实现异步方法 ``search_subscription(request)``，只返回适合自动交付的明确匹配结果。
+    支持指定范围的来源可提供 ``search_group_subscription(request, scope_id)``，每条结果须证明范围归属。
     """
 
     @property

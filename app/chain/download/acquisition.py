@@ -16,16 +16,18 @@ from typing import Optional
 
 import anyio
 
+import app.chain.download.strm as delivery_format
 from app.application.history import get_download_owner
 from app.chain.download.delivery import deliver_resource
 from app.chain.search import SearchChain
-from app.chain.search.resources import automatic_resource, resource_selection, select_episode
+from app.chain.search.resources import automatic_resource, in_subscription_scope, resource_selection, select_episode
 from app.domain.resources import (
     AcquisitionRequest,
     AcquisitionResult,
     AcquisitionStatus,
     Resource,
     StagedAcquisitionProvider,
+    SubscriptionGroup,
 )
 from app.runtime.execution import await_task_to_terminal
 from app.runtime.extensions.plugin.resources import RegisteredSource, ResourceRegistry
@@ -93,11 +95,14 @@ class _Stage:
     暂存期间持有原目录的文件描述符，防止目录被换掉后按原路径使用或删除其他文件。
     """
 
-    def __init__(self, authorized: Optional[Callable[[], bool]]) -> None:
+    def __init__(
+        self, authorized: Optional[Callable[[], bool]], group: Optional[SubscriptionGroup] = None,
+    ) -> None:
         """
         目录在线程中创建；即使创建期间取消，调用方也能在收尾时取得原目录。
         """
         self.authorized = authorized
+        self.group = group
         self.acquiring = False
         self.cancelled = threading.Event()
         self.path: Optional[Path] = None
@@ -154,9 +159,9 @@ def _completed(result: AcquisitionResult) -> AcquisitionResult:
     result = AcquisitionResult.model_validate(result)
     if (
         result.status is not AcquisitionStatus.COMPLETED or len(result.files) != 1
-        or Path(result.files[0]).suffix.lower() != ".strm"
+        or not delivery_format.accepts(Path(result.files[0]))
     ):
-        raise ValueError("未完成单个 STRM 的交付")
+        raise ValueError("未完成单个文件的交付")
     return result
 
 
@@ -252,7 +257,12 @@ async def _acquire(
     if not source:
         return None
     if stage.authorized is not None:
-        if not inspect.iscoroutinefunction(getattr(source.source, "search_subscription", None)):
+        method = "search_group_subscription" if stage.group else "search_subscription"
+        if not inspect.iscoroutinefunction(getattr(source.source, method, None)):
+            return None
+        if stage.group and (
+            source.plugin_id != stage.group.plugin_id or not in_subscription_scope(candidate, stage.group)
+        ):
             return None
     provider = registry.staged_provider(source, candidate.type_id)
     if provider is None:
@@ -261,9 +271,8 @@ async def _acquire(
     resource = source.types[candidate.type_id].validate_resource(candidate).model_copy(
         update={
             "source_name": None, "page_url": None, "thumbnail_url": None, "match_warning": None,
-            "match_level": None, "author_id": None, "author_name": None, "author_url": None,
-            "source_order": None, "playlists": (), "can_expand": False, "season_episode_count": None,
-            "season_episode_numbers": (), "library_episodes": (), "can_subscribe": False,
+            "match_level": None, "byline": None, "byline_verified": False, "source_order": None, "groups": (),
+            "season_episode_count": None, "season_episode_numbers": (), "library_episodes": (),
         },
     )
     request_id = hashlib.sha256(selection.model_dump_json().encode()).hexdigest()
@@ -340,6 +349,7 @@ async def acquire_resource(
 
 async def acquire_subscription_resource(
     candidate: Resource, *, registry: ResourceRegistry, is_current: Callable[[], bool],
+    group: Optional[SubscriptionGroup] = None,
 ) -> Optional[str]:
     """
     提交本轮已匹配且经授权的订阅资源，复用手动交付的串行保护与历史。
@@ -347,6 +357,7 @@ async def acquire_subscription_resource(
     :param candidate: 订阅链从专用来源选出的唯一候选
     :param registry: 订阅检索所用的当前注册表
     :param is_current: 在线程中核实订阅状态、归属和权限是否仍有效
+    :param group: 当前订阅的独立范围，要求同一组的成员证明和专用异步能力
     :return: 核实落盘和历史后的下载编号，拒绝、失败或失效时返回空
     """
     selection = resource_selection(candidate)
@@ -359,13 +370,14 @@ async def acquire_subscription_resource(
         """
         return registry, candidate
 
-    return await _run(selection, resolve, is_current)
+    return await _run(selection, resolve, is_current, group)
 
 
 async def _run(
     selection: ResourceDownloadRequest,
     resolve: Callable[[], Awaitable[tuple[ResourceRegistry, Optional[Resource]]]],
     authorized: Optional[Callable[[], bool]] = None,
+    group: Optional[SubscriptionGroup] = None,
 ) -> Optional[str]:
     """
     串行化同一作品的手动与订阅请求，并将暂存生命周期托管给宿主。
@@ -375,7 +387,7 @@ async def _run(
         if key in _inflight:
             return None
         _inflight.add(key)
-    stage = _Stage(authorized)
+    stage = _Stage(authorized, group)
 
     async def execute() -> Optional[str]:
         """

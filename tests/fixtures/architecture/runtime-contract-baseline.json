@@ -11975,6 +11975,16 @@
       },
       {
         "kind": "import",
+        "name": "MediaSource",
+        "target": "app.schemas.types.MediaSource"
+      },
+      {
+        "kind": "import",
+        "name": "MediaType",
+        "target": "app.schemas.types.MediaType"
+      },
+      {
+        "kind": "import",
         "name": "RESOURCE_EXTENSION_API_VERSION",
         "target": "app.domain.resources.RESOURCE_EXTENSION_API_VERSION"
       },
@@ -11990,13 +12000,28 @@
       },
       {
         "kind": "import",
-        "name": "ResourcePlaylist",
-        "target": "app.domain.resources.ResourcePlaylist"
+        "name": "ResourceEpisode",
+        "target": "app.domain.resources.ResourceEpisode"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceExpansion",
+        "target": "app.domain.resources.ResourceExpansion"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceGroup",
+        "target": "app.domain.resources.ResourceGroup"
       },
       {
         "kind": "import",
         "name": "ResourceSchema",
         "target": "app.domain.resources.ResourceSchema"
+      },
+      {
+        "kind": "import",
+        "name": "ResourceSeason",
+        "target": "app.domain.resources.ResourceSeason"
       },
       {
         "kind": "import",
@@ -12017,6 +12042,11 @@
         "kind": "import",
         "name": "StagedAcquisitionProvider",
         "target": "app.domain.resources.StagedAcquisitionProvider"
+      },
+      {
+        "kind": "import",
+        "name": "load_resource_season",
+        "target": "app.chain.search.season.load_resource_season"
       }
     ],
     "app.sdk.scheduler": [

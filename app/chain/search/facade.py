@@ -32,8 +32,7 @@ from app.schemas.types import EventType, MediaSource, MediaType
 
 if TYPE_CHECKING:
     from app.domain.resources import SearchRequest, SubscriptionGroup
-    from app.schemas.context import Context as SearchContext
-    from app.schemas.search import SearchAuthorRequest, SearchLastContextData, SearchPlaylistRequest
+    from app.schemas.search import SearchGroupRequest, SearchGroupResult, SearchLastContextData
 
 _PUBLIC_MODULE = "app.chain.search"
 _Handler = TypeVar("_Handler", bound=Callable[..., Any])
@@ -66,30 +65,26 @@ class SearchChain(ChainBase):
         async for event in SearchManualOwner.events(cast(_SearchOwnerBase, self), params=params):
             yield event
 
-    async def search_resource_author(
-        self, user_id: int, anchor: "SearchAuthorRequest",
-    ) -> Optional[list["SearchContext"]]:
+    async def search_resource_group(
+        self, user_id: int, anchor: "SearchGroupRequest",
+    ) -> Optional["SearchGroupResult"]:
         """
-        复用当前用户最近的详情搜索展开同一来源和季内的发布作者。
-        """
-        return await expand_resources(cast(_SearchOwnerBase, self), user_id, anchor)
+        在同一次剧季详情搜索中按来源声明的可见分组补查。
 
-    async def search_resource_playlist(
-        self, user_id: int, anchor: "SearchPlaylistRequest",
-    ) -> Optional[list["SearchContext"]]:
-        """
-        在当前用户最近的剧集详情搜索范围内补充指定播放列表的成员。
+        :param user_id: 已核实的当前用户
+        :param anchor: 本人选择的分组及锚点候选
+        :return: 变化项和能否继续补查，过期或失败时留空
         """
         return await expand_resources(cast(_SearchOwnerBase, self), user_id, anchor)
 
     async def resource_subscription_anchor(
-        self, user_id: int, anchor: "SearchAuthorRequest | SearchPlaylistRequest", *, bind: bool,
+        self, user_id: int, anchor: "SearchGroupRequest", *, bind: bool,
     ) -> tuple["SubscriptionGroup", "SearchRequest", str]:
         """
         核对本人最近一次整季详情搜索中的下游自动交付授权范围。
 
         :param user_id: 已核验的登录用户主键
-        :param anchor: 用户选择的频道或播放列表视频
+        :param anchor: 用户选择的可见分组及锚点
         :param bind: 是否需要验证来源允许自动订阅
         :return: 本人搜索中的分组、检索条件及快照版本
         """

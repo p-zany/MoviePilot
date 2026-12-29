@@ -28,9 +28,9 @@ from app.schemas.context import Context as _SchemaContext
 from app.schemas.context import SubtitleInfo as _SchemaSubtitleInfo
 from app.schemas.media import resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
-from app.schemas.search import SearchAuthorRequest as _SchemaSearchAuthorRequest
+from app.schemas.search import SearchGroupRequest as _SchemaSearchGroupRequest
+from app.schemas.search import SearchGroupResult as _SchemaSearchGroupResult
 from app.schemas.search import SearchLastContextData as _SchemaSearchLastContextData
-from app.schemas.search import SearchPlaylistRequest as _SchemaSearchPlaylistRequest
 from app.schemas.search import SearchRecommendStatusData as _SchemaSearchRecommendStatusData
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import MediaSource, MediaType
@@ -484,41 +484,26 @@ async def search_latest_context(_: _SchemaTokenPayload = Depends(require_operati
 
 
 @router.post(
-    "/resource/author",
-    summary="展开最近剧集搜索中同一作者的更多候选",
-    response_model=List[_SchemaContext],
+    "/resource/group",
+    summary="补查最近剧集搜索中指定分组的候选",
+    response_model=_SchemaResponse[_SchemaSearchGroupResult],
 )
-async def search_resource_author(
-    anchor: _SchemaSearchAuthorRequest,
+async def search_resource_group(
+    anchor: _SchemaSearchGroupRequest,
     token: _SchemaTokenPayload = Depends(require_operation_token("search.torrents")),
 ) -> Any:
     """
-    只返回同一搜索快照内新增或补充播放列表的候选，不接受作者网址、关键词或客户端指定的账号。
+    补查本人最近一次详情检索中的可见分组，已知成员与查询目标由宿主恢复。
+
+    :param anchor: 锚点候选及分组身份，不接受自选查询参数
+    :param token: 宿主已验签并核实搜索权限的用户令牌
+    :return: 新增或分组变化的候选及当前组能否继续补查
     """
     user_id = _search_user_id(token)
-    items = await SearchChain().search_resource_author(user_id, anchor) if user_id else None
-    if items is None:
-        return _SchemaResponse(success=False, message="未能展开作者资源，请重试或重新搜索")
-    return _SchemaResponse(success=True, data=items)
-
-
-@router.post(
-    "/resource/playlist",
-    summary="继续读取最近剧集搜索中的播放列表",
-    response_model=List[_SchemaContext],
-)
-async def search_resource_playlist(
-    anchor: _SchemaSearchPlaylistRequest,
-    token: _SchemaTokenPayload = Depends(require_operation_token("search.torrents")),
-) -> Any:
-    """
-    只返回本人搜索中新增的列表成员。已收录的视频编号和查询目标由宿主恢复。
-    """
-    user_id = _search_user_id(token)
-    items = await SearchChain().search_resource_playlist(user_id, anchor) if user_id else None
-    if items is None:
-        return _SchemaResponse(success=False, message="未能加载播放列表，请重试或重新搜索")
-    return _SchemaResponse(success=True, data=items)
+    result = await SearchChain().search_resource_group(user_id, anchor) if user_id else None
+    if result is None:
+        return _SchemaResponse(success=False, message="未能加载分组资源，请重试或重新搜索")
+    return _SchemaResponse(success=True, data=result)
 
 
 @router.get(

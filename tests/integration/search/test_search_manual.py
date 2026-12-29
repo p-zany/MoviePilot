@@ -16,6 +16,7 @@ from app.chain.search import manual as manual_module
 from app.chain.search.facade import SearchChain
 from app.chain.search.manual import SearchManualOwner, decode_source, encode_source
 from app.domain.context import Context, MediaInfo, TorrentInfo
+from app.domain.resources import ResourceExpansion, ResourceGroup
 from app.schemas.types import MediaSource, MediaType
 
 
@@ -805,7 +806,8 @@ def resource_search(manual_owner, monkeypatch):
                 media_source=request.media_source, media_id=request.media_id, media_type=request.media_type,
                 season=request.season, episodes=request.episodes or ((1, 2) if request.season is not None else ()),
                 match_warning="季号待核对" if request.episodes and key == "first" else None,
-                author_name="频道", author_id=key, can_expand=True, source_order=2 if key == "first" else 3,
+                byline="工作室", source_order=2 if key == "first" else 3,
+                groups=(ResourceGroup(id=key, title="版本", label="语言", expand_label="更多"),),
             )
             for key in ("first", "second", "first")
         ]
@@ -813,8 +815,7 @@ def resource_search(manual_owner, monkeypatch):
     registry = ResourceRegistry()
     source = SimpleNamespace(
         source_id="sample.source", source_name="公开资料库", type_ids=("video.clip",),
-        search=AsyncMock(side_effect=search), search_author=AsyncMock(return_value=[]),
-        search_playlist=AsyncMock(return_value=[]),
+        search=AsyncMock(side_effect=search), expand_group=AsyncMock(return_value=ResourceExpansion(items=())),
     )
     registry.replace("Sample", ResourceCapabilities(
         types=(ResourceType(type_id="video.clip", name="视频"),), sources=(source,),
@@ -946,12 +947,14 @@ async def test_exact_resource_only_result_round_trips_special_season(resource_se
     assert not (await endpoint.search_latest_context(TokenPayload(sub=18))).data.results
     source = owner.pluginmanager.resource_registry.source_snapshot()[0].source
     anchor = _anchor(restored.results[0].resource)
-    assert await owner.search_resource_author(18, anchor) is None
-    assert await owner.search_resource_author(17, anchor) == []
-    expanded_request, author = source.search_author.await_args.args
-    assert author == "first" and expanded_request == request
-    assert await owner.search_resource_author(17, anchor) is None
-    source.search_author.assert_awaited_once()
+    assert await owner.search_resource_group(18, anchor) is None
+    empty = await owner.search_resource_group(17, anchor)
+    assert not empty.items and not empty.has_more
+    expanded_request, group_id, known = source.expand_group.await_args.args
+    assert group_id == "first" and expanded_request == request
+    assert [item.resource_id for item in known] == ["first", "second"]
+    assert await owner.search_resource_group(17, anchor) is None
+    source.expand_group.assert_awaited_once()
 
 
 async def _empty_search_batches(**_params):
@@ -1036,34 +1039,40 @@ async def test_resource_page_distinguishes_empty_from_failure(resource_search, m
     assert (await owner.async_last_search_context(17)).diagnostics.model_dump(mode="json") == diagnostics
 
 
-def _anchor(item):
+def _anchor(item, group_id=None):
     """
-    模拟浏览器只回传作者展开所需的九项身份。
+    浏览器只回传原始候选身份和需要展开的组号。
     """
-    from app.schemas.search import SearchAuthorRequest
+    from app.schemas.search import SearchGroupRequest
 
-    return SearchAuthorRequest.model_validate(item.model_dump(include=set(SearchAuthorRequest.model_fields)))
+    return SearchGroupRequest(
+        **item.model_dump(include=set(SearchGroupRequest.model_fields)), group_id=group_id or item.groups[0].id,
+    )
 
 
 @pytest_asyncio.fixture
-async def author_search(resource_search):
+async def group_search(resource_search):
     """
-    在当前用户缓存两位同名作者和跨作者的播放列表。第一位的候选仅供查看。
+    两种语言共享一个地区分组。第一个候选仅供查看。
     """
-    from app.domain.resources import Resource, ResourcePlaylist
+    from app.domain.resources import Resource
     from app.schemas.search import SearchLastContextData
 
     owner, _ = resource_search
     registration = owner.pluginmanager.resource_registry.source_snapshot()[0]
+    group = ResourceGroup(id="a", label="语言", title="英语", scope_id="original", expand_label="更多")
+    common = ResourceGroup(id="both", label="地区", title="全部", expand_label="下一页")
     origin = Resource(
         type_id="video.clip", source_id="sample.source", resource_id="one", title="原始视频",
         media_source="themoviedb", media_id="7", media_type="电视剧", season=0, episodes=(2,),
-        author_id="a", author_name="同名作者", can_expand=True, source_order=1,
+        byline="制作组", source_order=1, groups=(group, common),
         season_episode_numbers=(2, 5), library_episodes=(5,),
         registration_id=registration.registration_id, view_only=True,
-        playlists=(ResourcePlaylist(id="both", title="跨作者列表", can_expand=True),),
     )
-    other = origin.model_copy(update={"resource_id": "two", "author_id": "b", "source_order": 4})
+    other = origin.model_copy(update={
+        "resource_id": "two", "groups": (group.model_copy(update={"id": "b", "scope_id": "dub"}), common),
+        "source_order": 4,
+    })
     context = SearchLastContextData.model_validate({
         "params": {"type": "电视剧", "media_source": "themoviedb", "media_id": "7", "result_type": "torrent",
                    "season": "0", "episode": "2"},
@@ -1074,25 +1083,22 @@ async def author_search(resource_search):
         ],
     })
     await owner.async_save_search_context(17, context)
-    return owner, registration.source.search_author, origin, context
+    return owner, registration.source.expand_group, origin, context
 
 
 @pytest.mark.asyncio
-async def test_subscription_group_requires_whole_season_personal_registered_anchor(author_search, monkeypatch):
+async def test_subscription_group_requires_whole_season_personal_registered_anchor(group_search, monkeypatch):
     """
-    缓存恢复实际集号及入库预览。单集查询、伪造列表和他人搜索不能授权剧季订阅。
+    缓存恢复实际集号及入库预览。单集查询、伪造分组和他人搜索不能授权剧季订阅。
     """
-    from app.schemas.search import ResourcePlaylistSubscription
+    from app.schemas.search import ResourceGroupSubscription
 
-    owner, _, item, context = author_search
+    owner, _, item, context = group_search
     registry = owner.pluginmanager.resource_registry
     source = registry.source_snapshot()[0].source
-    source.search_subscription = AsyncMock(return_value=[])
     source.search_group_subscription = AsyncMock(return_value=[])
     monkeypatch.setattr(registry, "staged_provider", lambda *_: object())
-    anchor = ResourcePlaylistSubscription(
-        **_anchor(item).model_dump(exclude={"author_id"}), playlist_id="both", action="bind",
-    )
+    anchor = ResourceGroupSubscription(**_anchor(item).model_dump(), action="bind")
     restored = (await owner.async_last_search_context(17)).results[0].resource
     assert restored.season_episode_numbers == (2, 5) and restored.library_episodes == (5,)
     with pytest.raises(ValueError):
@@ -1102,173 +1108,139 @@ async def test_subscription_group_requires_whole_season_personal_registered_anch
     with pytest.raises(ValueError):
         await owner.resource_subscription_anchor(17, anchor, bind=True)
     group, request, _ = await owner.resource_subscription_anchor(17, anchor, bind=False)
-    assert group.group_id == "both" and request.season == 0 and not request.episodes
-    context.results[0].resource = item.model_copy(update={"can_subscribe": True, "view_only": False})
+    assert group.scope_id == "original" and request.season == 0 and not request.episodes
+    member = item.groups[0].model_copy(update={"can_subscribe": True, "expand_label": None})
+    context.results[0].resource = item.model_copy(update={"groups": (member,), "view_only": False})
     await owner.async_save_search_context(17, context)
     assert (await owner.resource_subscription_anchor(17, anchor, bind=True))[0] == group
     for user_id, value in (
-        (18, anchor), (17, _anchor(item)), (17, anchor.model_copy(update={"playlist_id": "other"})),
+        (18, anchor), (17, anchor.model_copy(update={"group_id": "other"})),
         (17, anchor.model_copy(update={"registration_id": "stale"})),
     ):
         with pytest.raises(ValueError):
             await owner.resource_subscription_anchor(user_id, value, bind=True)
-    context.results[0].resource = context.results[0].resource.model_copy(update={"playlists": ()})
+    hidden = member.model_copy(update={"visible": False, "can_subscribe": False, "scope_id": None})
+    context.results[0].resource = item.model_copy(update={"groups": (hidden,)})
     await owner.async_save_search_context(17, context)
-    channel, _, _ = await owner.resource_subscription_anchor(17, _anchor(item), bind=True)
-    assert channel.kind == "author" and channel.group_id == "a"
+    with pytest.raises(ValueError):
+        await owner.resource_subscription_anchor(17, anchor, bind=False)
     source.search_group_subscription.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_author_limits_scope_preserves_duplicate_authorization_and_updates_playlists(author_search):
+async def test_group_limits_scope_preserves_duplicate_authorization_and_updates_membership(group_search):
     """
-    只在同季同作者内补充列表归属。保留跨作者列表和旧候选权限，拒绝重写原视频或越界。
+    原候选只改组。隐藏的成员可用于归属核验，不能授权操作。
     """
-    from app.domain.resources import ResourcePlaylist
-
-    owner, expand, original, _ = author_search
+    owner, expand, original, _ = group_search
     anchor = _anchor(original)
-    for update in ({"season": 1}, {"resource_id": "two"}, {"author_id": "b"}, {"registration_id": "old"}):
-        assert await owner.search_resource_author(17, anchor.model_copy(update=update)) is None
-    expand.assert_not_awaited()
+    member, other = original.groups
+    hidden = member.model_copy(update={"visible": False, "scope_id": None, "expand_label": None})
+    extra = ResourceGroup(id="extra", label="字幕", title="双语")
     entry = original.model_copy(update={
-        "view_only": False, "title": "不能重写", "source_order": 0,
-        "playlists": (ResourcePlaylist(id="extra", title="补充列表"),),
+        "view_only": False, "title": "不能重写", "source_order": 0, "groups": (hidden, other, extra),
     })
-    fresh = entry.model_copy(update={"resource_id": "fresh", "source_order": 1})
-    expand.return_value = [
-        entry, entry, fresh, fresh, fresh.model_copy(update={"resource_id": "stolen", "author_id": "b"}),
-        fresh.model_copy(update={"resource_id": "two"}),
+    fresh = entry.model_copy(update={"resource_id": "fresh", "source_order": 1, "groups": (member,)})
+    expand.return_value = ResourceExpansion(items=(
+        entry, entry, fresh, fresh, fresh.model_copy(update={"resource_id": "stolen", "groups": (other,)}),
         fresh.model_copy(update={"resource_id": "other-season", "season": 1}),
         fresh.model_copy(update={"resource_id": "other-episode", "episodes": (1,)}),
         fresh.model_copy(update={"resource_id": "other-show", "media_id": "8"}),
-    ]
-    changed = await owner.search_resource_author(17, anchor)
-    assert [row.resource.resource_id for row in changed] == ["one", "fresh"]
+    ))
+    changed = await owner.search_resource_group(17, anchor)
+    assert [row.resource.resource_id for row in changed.items] == ["one", "fresh"]
+    assert not changed.has_more
     latest = await owner.async_last_search_context(17)
     first, second, added = (row.resource for row in latest.results)
-    assert [group.id for group in first.playlists] == ["both", "extra"]
-    assert first.view_only and first.title == original.title and not first.can_expand
-    assert second.can_expand and second.author_id == "b" and second.playlists == original.playlists
-    assert not added.can_expand and added.source_order == 5 and added.registration_id == anchor.registration_id
-    assert await owner.search_resource_author(17, anchor) is None
+    assert first.groups == (hidden, other, extra)
+    assert first.view_only and first.title == original.title and first.source_order == 1
+    assert second.groups[0].id == "b" and second.groups[1] == other
+    assert not added.groups[0].expand_label and added.source_order == 5 and added.registration_id == anchor.registration_id
+    assert await owner.search_resource_group(17, anchor) is None
     expand.assert_awaited_once()
 
 
-def _playlist_anchor(item):
-    """
-    播放列表锚点只带一个真实列表编号，不传发布作者和已知成员。
-    """
-    from app.schemas.search import SearchPlaylistRequest
-
-    return SearchPlaylistRequest(
-        **item.model_dump(include=set(SearchPlaylistRequest.model_fields)), playlist_id=item.playlists[0].id,
-    )
-
-
 @pytest.mark.asyncio
-async def test_playlist_continuation_merges_existing_video_and_updates_all_members(author_search):
+async def test_removed_group_cannot_regain_privileges_on_later_page(group_search):
     """
-    按本人完整列表去重。更新跨频道收录时保留原视频权限，新增成员不得夹带其他列表。
+    防止通过移除组再重新加入来改变范围或恢复操作。内部记录不随公开缓存返回。
     """
-    from app.domain.resources import ResourcePlaylist
-
-    owner, author, original, context = author_search
-    read = owner.pluginmanager.resource_registry.source_snapshot()[0].source.search_playlist
-    anchor = _playlist_anchor(original)
-    other = ResourcePlaylist(id="other", title="同名", can_expand=True)
-    previous = original.model_copy(update={
-        "resource_id": "overlap", "author_id": "c", "playlists": (other,), "match_level": "low",
-        "episodes": (), "episode_choices": (2,), "match_warning": "待核对", "view_only": False,
-    })
-    context.results.append(context.results[0].model_copy(update={"resource": previous}))
-    context.results[1].resource = context.results[1].resource.model_copy(update={"match_level": "low"})
+    owner, expand, original, context = group_search
+    context.params["episode"] = ""
     await owner.async_save_search_context(17, context)
-    extra = ResourcePlaylist(id="unauthorized", title="同名", can_expand=True)
-    group = original.playlists[0]
-    incoming = original.model_copy(update={
-        "resource_id": "overlap", "author_id": "c", "view_only": False, "title": "不能重写",
-        "playlists": (extra, group), "can_download": True,
-    })
-    fresh = incoming.model_copy(update={
-        "resource_id": "fresh", "author_id": "d", "source_order": 2,
-        "playlists": (extra, group.model_copy(update={"can_expand": False})),
-    })
-    read.return_value = [
-        original, incoming, incoming, fresh, fresh,
-        fresh.model_copy(update={"resource_id": "wrong-list", "playlists": (extra,)}),
-        fresh.model_copy(update={"resource_id": "wrong-type", "type_id": "demo.other"}),
-        fresh.model_copy(update={"resource_id": "wrong-season", "season": 1}),
-        fresh.model_copy(update={"resource_id": "wrong-episode", "episodes": (1,)}),
-        fresh.model_copy(update={"resource_id": "wrong-show", "media_id": "8"}),
-    ]
-    added = await owner.search_resource_playlist(17, anchor)
-    request, playlist_id, known_ids = read.await_args.args
-    assert request.media_id == "7" and request.season == 0 and request.episodes == (2,)
-    assert playlist_id == "both" and known_ids == ("one", "two")
-    overlap, new = (row.resource for row in added)
-    assert overlap == previous.model_copy(update={"playlists": (other, group)})
-    assert new.author_id == "d" and new.playlists == (group,) and not new.can_download
-    assert [row.resource.resource_id for row in (await owner.async_last_search_context(17)).results] == [
-        "one", "two", "overlap", "fresh",
-    ]
-    read.return_value = []
-    assert await owner.search_resource_playlist(17, _playlist_anchor(new)) == []
-    assert read.await_args.args[2] == ("one", "two", "overlap", "fresh")
-    assert await owner.search_resource_playlist(17, anchor) is None
-    assert read.await_count == 2
-    current = await owner.async_last_search_context(17)
-    assert all(not row.resource.playlists[-1].can_expand for row in current.results)
-    assert current.results[2].resource.playlists[0].can_expand and current.results[0].resource.can_expand
-    author.return_value = [original.model_copy(update={"resource_id": "from-author", "playlists": (group, extra)})]
-    row, = await owner.search_resource_author(17, _anchor(original))
-    assert not row.resource.playlists[0].can_expand and row.resource.playlists[1].can_expand
-    assert await owner.search_resource_playlist(17, _playlist_anchor(row.resource)) is None
+    anchor = _anchor(original, "both")
+    member, common = original.groups
+    removed = original.model_copy(update={"groups": (common,)})
+
+    async def regroup(_request, group_id, known):
+        """
+        模拟来源尝试覆写已知候选属性并放宽原组的限制。只应采纳允许的分组变化。
+        """
+        assert group_id == "both" and len(known) == 2
+        known[0].attributes["untrusted"] = True
+        proposal = member.model_copy(update={"scope_id": "replaced", "can_subscribe": True, "can_batch": True})
+        return ResourceExpansion(items=(original.model_copy(update={"groups": (proposal, common)}),), has_more=True)
+
+    expand.side_effect = regroup
+    assert (await owner.search_resource_group(17, anchor)).has_more
+    retained = (await owner.async_last_search_context(17)).results[0].resource
+    assert retained.groups[0] == member and not retained.attributes
+    expand.side_effect = None
+    expand.return_value = ResourceExpansion(items=(removed,), has_more=True)
+    assert (await owner.search_resource_group(17, anchor)).has_more
+    latest = await owner.async_last_search_context(17)
+    assert latest.retired_groups and "retired_groups" not in latest.model_dump()
+    proposal = member.model_copy(update={"scope_id": "replaced", "can_subscribe": True, "can_batch": True})
+    expand.return_value = ResourceExpansion(items=(original.model_copy(update={"groups": (proposal, common)}),),
+                                            has_more=True)
+    changed = await owner.search_resource_group(17, anchor)
+    restored, retained = changed.items[0].resource.groups
+    assert retained == common and restored.visible and not restored.expand_label
+    assert not restored.can_subscribe and not restored.scope_id and not restored.can_batch
+    assert await owner.search_resource_group(17, _anchor(original)) is None
 
 
 @pytest.mark.asyncio
-async def test_playlist_requires_personal_manual_anchor_and_active_capability(author_search):
+async def test_group_requires_personal_manual_anchor_and_active_capability(group_search):
     """
-    拒绝过期或冒用的身份。频道能力不能代替列表能力，失败后保留原入口重试。
+    拒绝过期或冒用的身份。失败后保留原入口重试，空页也须尊重来源的继续标记。
     """
-    owner, author, original, context = author_search
+    owner, read, original, context = group_search
     source = owner.pluginmanager.resource_registry.source_snapshot()[0].source
-    read = source.search_playlist
-    anchor = _playlist_anchor(original)
-    for update in ({"playlist_id": "a"}, {"source_id": "other"}, {"type_id": "other"}, {"media_id": "8"},
-                   {"season": 1}, {"registration_id": "old"}, {"resource_id": "other"}):
-        assert await owner.search_resource_playlist(17, anchor.model_copy(update=update)) is None
-    assert await owner.search_resource_playlist(18, anchor) is None
+    anchor = _anchor(original)
+    for update in ({"group_id": "b"}, {"source_id": "other"}, {"type_id": "other"}, {"media_id": "8"},
+                   {"season": 1}, {"registration_id": "old"}, {"resource_id": "two"}):
+        assert await owner.search_resource_group(17, anchor.model_copy(update=update)) is None
+    assert await owner.search_resource_group(18, anchor) is None
     for update in ({"resource_source": "rss"}, {"media_info_is_target": False}):
         snapshot = context.model_copy(deep=True)
         snapshot.results[0] = snapshot.results[0].model_copy(update=update)
         await owner.async_save_search_context(17, snapshot)
-        assert await owner.search_resource_playlist(17, anchor) is None
+        assert await owner.search_resource_group(17, anchor) is None
     await owner.async_save_search_context(17, context)
-    source.search_playlist = Mock()
-    assert await owner.search_resource_playlist(17, anchor) is None
-    source.search_playlist.assert_not_called()
-    source.search_playlist = read
+    source.expand_group = Mock()
+    assert await owner.search_resource_group(17, anchor) is None
+    source.expand_group.assert_not_called()
+    source.expand_group = read
     read.assert_not_awaited()
-    author.assert_not_awaited()
-    read.side_effect = [TimeoutError(), RuntimeError("private"), []]
-    for _ in range(2):
-        assert await owner.search_resource_playlist(17, anchor) is None
+    read.side_effect = [TimeoutError(), RuntimeError("private"), [], ResourceExpansion(items=(), has_more=True),
+                        ResourceExpansion(items=())]
+    for _ in range(3):
+        assert await owner.search_resource_group(17, anchor) is None
         assert await owner.async_last_search_context(17) == context
-    assert await owner.search_resource_playlist(17, anchor) == []
-    assert await owner.search_resource_playlist(17, anchor) is None
+    assert (await owner.search_resource_group(17, anchor)).has_more
+    assert not (await owner.search_resource_group(17, anchor)).has_more
+    assert await owner.search_resource_group(17, anchor) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("playlist", [False, True])
-async def test_author_new_search_even_with_same_contents_wins_and_prevents_concurrent_queries(author_search, playlist):
+@pytest.mark.parametrize("group_id", ["a", "both"])
+async def test_group_new_search_even_with_same_contents_wins_and_prevents_concurrent_queries(group_search, group_id):
     """
     来源查询中不持有发布锁，同一用户的在途请求被限制，完全相同的新搜索也令旧扩展失效。
     """
-    owner, expand, original, context = author_search
-    anchor = _anchor(original)
-    if playlist:
-        expand = owner.pluginmanager.resource_registry.source_snapshot()[0].source.search_playlist
+    owner, expand, original, context = group_search
+    anchor = _anchor(original, group_id)
     started = asyncio.Event()
     finish = asyncio.Event()
 
@@ -1278,16 +1250,15 @@ async def test_author_new_search_even_with_same_contents_wins_and_prevents_concu
         """
         started.set()
         await finish.wait()
-        return [original.model_copy(update={"resource_id": "late"})]
+        return ResourceExpansion(items=(original.model_copy(update={"resource_id": "late"}),))
 
     expand.side_effect = delayed
-    query = (owner.search_resource_playlist(17, _playlist_anchor(original)) if playlist
-             else owner.search_resource_author(17, anchor))
+    query = owner.search_resource_group(17, anchor)
     pending = asyncio.create_task(query)
     try:
         await asyncio.wait_for(started.wait(), timeout=2)
-        assert await owner.search_resource_author(17, anchor) is None
-        assert await owner.search_resource_playlist(17, _playlist_anchor(original)) is None
+        assert await owner.search_resource_group(17, anchor) is None
+        assert await owner.search_resource_group(17, _anchor(original, "both")) is None
         await owner.async_save_search_context(17, context)
     finally:
         finish.set()
@@ -1297,19 +1268,19 @@ async def test_author_new_search_even_with_same_contents_wins_and_prevents_concu
 
 
 @pytest.mark.asyncio
-async def test_author_failure_and_reload_leave_original_snapshot_untouched(author_search, monkeypatch):
+async def test_group_failure_and_reload_leave_original_snapshot_untouched(group_search, monkeypatch):
     """
     超时、取消、来源异常及重载都不消耗原有入口，不提交不完整的扩展结果。
     """
     from app.chain.search import resources
 
-    owner, expand, original, context = author_search
+    owner, expand, original, context = group_search
     anchor = _anchor(original)
     expand.side_effect = RuntimeError("private")
-    assert await owner.search_resource_author(17, anchor) is None
+    assert await owner.search_resource_group(17, anchor) is None
     expand.side_effect = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
-        await owner.search_resource_author(17, anchor)
+        await owner.search_resource_group(17, anchor)
 
     async def delayed(*_args):
         """
@@ -1319,46 +1290,41 @@ async def test_author_failure_and_reload_leave_original_snapshot_untouched(autho
 
     monkeypatch.setattr(resources, "_SOURCE_TIMEOUT_SECONDS", 0.01)
     expand.side_effect = delayed
-    assert await owner.search_resource_author(17, anchor) is None
+    assert await owner.search_resource_group(17, anchor) is None
     registry = owner.pluginmanager.resource_registry
 
     async def deactivate(*_args):
         """
-        在作者展开过程中令其注册失效。
+        在分组展开过程中令其注册失效。
         """
         registry.remove("Sample")
-        return [original.model_copy(update={"resource_id": "late"})]
+        return ResourceExpansion(items=(original.model_copy(update={"resource_id": "late"}),))
 
     expand.side_effect = deactivate
-    assert await owner.search_resource_author(17, anchor) is None
+    assert await owner.search_resource_group(17, anchor) is None
     assert await owner.async_last_search_context(17) == context
     assert not registry.source_snapshot()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("playlist", [False, True])
-async def test_author_expansion_keeps_original_search_scope_and_bounded_response(author_search, playlist):
+@pytest.mark.parametrize("group_id", ["a", "both"])
+async def test_group_expansion_keeps_original_search_scope_and_bounded_response(group_search, group_id):
     """
-    站点限定不允许绕行到作者或列表查询，恢复有效快照后也只处理前一百条返回值。
+    站点限定不允许绕行到分组查询，恢复有效快照后也只处理前一百条返回值。
     """
-    owner, expand, original, context = author_search
-    if playlist:
-        anchor = _playlist_anchor(original)
-        query = owner.search_resource_playlist
-        expand = owner.pluginmanager.resource_registry.source_snapshot()[0].source.search_playlist
-    else:
-        anchor = _anchor(original)
-        query = owner.search_resource_author
+    owner, expand, original, context = group_search
+    anchor = _anchor(original, group_id)
+    query = owner.search_resource_group
     context.params["sites"] = "1"
     await owner.async_save_search_context(17, context)
     assert await query(17, anchor) is None
     expand.assert_not_awaited()
     context.params["sites"] = ""
     await owner.async_save_search_context(17, context)
-    expand.return_value = [
+    expand.return_value = ResourceExpansion(items=tuple(
         original.model_copy(update={"source_order": 101 - i, "resource_id": f"clip-{i}"}) for i in range(101)
-    ]
-    changed = await query(17, anchor)
+    ))
+    changed = (await query(17, anchor)).items
     assert len(changed) == 100
     assert changed[0].resource.resource_id == "clip-99" and changed[-1].resource.resource_id == "clip-0"
     assert [row.resource.source_order for row in changed] == list(range(5, 105))

@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 93
+version: 94
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -645,11 +645,10 @@ token exchange downloads retain their existing credential rules.
 
 - To find one episode via `search.torrents`, send `mtype=tv`, `season` (including
   0 for specials), and a positive `episode`. Surface any `resource.match_warning`
-  for manual review. Never confirm a match on the user's behalf. Channel search,
-  playlist continuation, episode selection from `episode_choices`, batch delivery,
-  and group subscriptions are Web-only. Treat `season_episode_numbers` and
-  `library_episodes` as display hints. Never act on `can_subscribe` via Agent tools.
-  A playlist can contain videos from multiple channels. The optional
+  for manual review. Never confirm a match on the user's behalf. Group expansion,
+  episode selection from `episode_choices`, batch delivery, and scoped subscriptions
+  are Web-only. Treat `season_episode_numbers` and `library_episodes` as display
+  hints. Never act on `resource.groups` via Agent tools. The optional
   `resource.season_episode_count` gives the full season's episode count for
   display only. Episode numbers can have gaps.
 - Search results may include a `resource` object. Keep versions distinct by

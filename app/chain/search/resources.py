@@ -6,9 +6,9 @@ import asyncio
 import inspect
 import re
 import threading
-from collections.abc import Iterable, Sequence
-from itertools import islice
-from typing import TYPE_CHECKING, Optional, TypedDict, TypeIs, Union
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Optional, TypedDict
 
 from app.application.subscription.activity import current_activity_run
 from app.chain.search.contract import _SearchOwnerBase
@@ -18,6 +18,8 @@ from app.domain.resources import (
     BUILTIN_BT_SOURCE_ID,
     BUILTIN_BT_TYPE_ID,
     Resource,
+    ResourceExpansion,
+    ResourceGroup,
     SearchRequest,
     SubscriptionGroup,
 )
@@ -30,9 +32,7 @@ from app.schemas.types import MediaSource, MediaType
 
 if TYPE_CHECKING:
     from app.schemas.context import Context as SearchContext
-    from app.schemas.search import SearchAuthorRequest, SearchLastContextData, SearchPlaylistRequest
-
-    _Expansion = Union[SearchAuthorRequest, SearchPlaylistRequest]
+    from app.schemas.search import SearchGroupRequest, SearchGroupResult, SearchLastContextData
 
 # 含排队在内的单轮等待上限，避免慢源让整页结果一直不能交付。
 _SOURCE_TIMEOUT_SECONDS = 20.0
@@ -43,7 +43,7 @@ _MAX_CHOICE_SEASONS = 4
 # 每个来源的分集核验共享总预算，给候选投影预留时间。
 _CHOICE_TIMEOUT_SECONDS = 3.0
 _PROJECTION_RESERVE_SECONDS = 0.1
-# 频道和播放列表补查共用名额且不排队，同一用户限一次在途请求，进程内共用四个名额。
+# 分组补查共用名额且不排队，同一用户限一次在途请求，进程内共用四个名额。
 _expansion_guard = threading.Lock()
 _active_expansions: set[int] = set()
 # 除类型校验外，拒绝扩展属性中常见的凭据字段和传输地址。来源只需提供稳定标识。
@@ -203,10 +203,9 @@ def _validate(source: RegisteredSource, request: SearchRequest, value: object) -
         if not declared:
             return None
         candidate = declared.validate_resource(value)
-        # 仅允许契约中经过白名单检查的地址，列表标题和编号也要进行公开性校验。
+        # 只有经过契约白名单校验的地址例外；分组说明和编号同样要进行公开性检查。
         public = candidate.model_dump(mode="json", exclude={
-            "page_url": True, "thumbnail_url": True, "source_name": True, "author_url": True,
-            "playlists": {"__all__": {"page_url"}},
+            "page_url": True, "thumbnail_url": True, "source_name": True, "groups": {"__all__": {"page_url"}},
         })
         if _matches(request, candidate) and _is_public(public):
             return candidate
@@ -323,123 +322,136 @@ def automatic_resource(item: Resource) -> bool:
     return not (item.view_only or item.match_warning or item.episode_choices) and item.match_level in (None, "high")
 
 
-def _is_author(anchor: "_Expansion") -> TypeIs["SearchAuthorRequest"]:
+def _member(item: Resource, anchor: "SearchGroupRequest") -> Optional[ResourceGroup]:
     """
-    只在补查时加载请求类型，避免宿主启动时连带加载搜索诊断模型。
-    """
-    from app.schemas.search import SearchAuthorRequest
-
-    return isinstance(anchor, SearchAuthorRequest)
-
-
-def _in_group(item: Resource, anchor: "_Expansion", *, require_open: bool = False) -> bool:
-    """
-    核实真实发布者或列表收录关系。只有对应标记仍可查询的成员才能作为锚点。
+    以资源类型和分组编号核实来源声明的归属，隐藏成员可用于证明补查结果的范围。
     """
     if item.type_id != anchor.type_id:
-        return False
-    if _is_author(anchor):
-        return item.author_id == anchor.author_id and (not require_open or item.can_expand)
-    return any(group.id == anchor.playlist_id and (not require_open or group.can_expand) for group in item.playlists)
+        return None
+    return next((group for group in item.groups if group.id == anchor.group_id), None)
 
 
 def _subscribable(
-    source: RegisteredSource, item: Resource, request: SearchRequest, available: set[str],
+    source: RegisteredSource, group: ResourceGroup, *, available: bool,
 ) -> bool:
     """
-    只有可交付、支持指定分组并允许订阅的整季手动搜索才允许确认。
+    订阅须有稳定范围、自动交付能力和来源明确授权。
     """
     return bool(
-        item.can_subscribe and not request.episodes and item.type_id in available
-        and (item.playlists or item.author_id)
+        available and group.visible and group.can_subscribe and group.scope_id
         and inspect.iscoroutinefunction(getattr(source.source, "search_group_subscription", None))
-        and inspect.iscoroutinefunction(getattr(source.source, "search_subscription", None))
     )
+
+
+def _groups(
+    source: RegisteredSource, item: Resource, request: SearchRequest, *, available: bool,
+) -> tuple[ResourceGroup, ...]:
+    """
+    来源决定分组。宿主仅收窄操作，隐藏成员、指定单集和不可用的交付方都不能授权整季入库。
+    """
+    expandable = inspect.iscoroutinefunction(getattr(source.source, "expand_group", None))
+    return tuple(group.model_copy(update={
+        "expand_label": group.expand_label if group.visible and expandable else None,
+        "can_batch": group.visible and group.can_batch and available and not request.episodes,
+        "scope_id": group.scope_id if group.visible and not request.episodes else None,
+        "can_subscribe": _subscribable(source, group, available=available and not request.episodes),
+    }) for group in item.groups)
 
 
 def _project(
     source: RegisteredSource, request: SearchRequest, item: Resource, available: set[str], *,
-    subscription: bool, anchor: Optional["_Expansion"],
+    subscription: bool, group: Optional[SubscriptionGroup],
 ) -> Resource:
     """
-    由宿主独立核实交付、频道搜索和列表续读能力。频道补查发现的新列表也可以继续读取。
+    由宿主核实交付和分组操作。手动剧集详情以外不提供分组入口。
     """
     selected = select_episode(item, item.episode_choices[:1])
     manual_tv = (
         not subscription and item.season is not None and len(item.resource_id) <= 256
         and request.media_type == MediaType.TV.value and request.media_source == MediaSource.TMDB.value
     )
-    playlists = item.playlists
-    if anchor is not None and not _is_author(anchor):
-        # 列表补读只证明本列表的收录关系，不能借机授予其他列表的查询入口。
-        playlists = tuple(group for group in playlists if group.id == anchor.playlist_id)
-    if any(group.can_expand for group in playlists) and not (
-        manual_tv and inspect.iscoroutinefunction(getattr(source.source, "search_playlist", None))
-    ):
-        playlists = tuple(group.model_copy(update={"can_expand": False}) for group in playlists)
+    supported = item.type_id in available
+    groups = _groups(source, item, request, available=supported) if manual_tv else ()
+    if group:
+        # 指定订阅在获取前还会复核该证明，不能提前清除。
+        groups = tuple(member for member in item.groups if member.visible and member.scope_id == group.scope_id)
     return item.model_copy(update={
         "source_name": source.source_name,
         "registration_id": source.registration_id,
-        "can_download": item.type_id in available and selected is not None and resource_selection(selected) is not None,
-        "playlists": playlists,
+        "can_download": supported and selected is not None and resource_selection(selected) is not None,
+        "groups": groups,
         "season_episode_numbers": item.season_episode_numbers if manual_tv else (),
         "library_episodes": item.library_episodes if manual_tv else (),
-        "can_subscribe": manual_tv and _subscribable(source, item, request, available),
-        "can_expand": bool(
-            manual_tv and anchor is None and item.can_expand and item.author_id
-            and inspect.iscoroutinefunction(getattr(source.source, "search_author", None))
-        ),
     })
 
 
+@dataclass(slots=True)
+class _Expansion:
+    """
+    一次补查。是否还有后续页由来源独立于本页条目数量声明。
+
+    :param anchor: 本人确认的组锚点
+    :param known: 从同一快照提取的全部同范围候选
+    :param has_more: 本页成功返回后是否可继续补查
+    """
+
+    anchor: "SearchGroupRequest"
+    known: tuple[Resource, ...]
+    has_more: bool = False
+
+    async def query(self, source: RegisteredSource, request: SearchRequest) -> tuple[Resource, ...]:
+        """
+        来源仅接收隔离副本。无能力、非法返回或异常均不能关闭用户仍可重试的入口。
+        """
+        method = getattr(source.source, "expand_group", None)
+        if not inspect.iscoroutinefunction(method):
+            raise ValueError("来源未启用分组补查")
+        copies = tuple(item.model_copy(deep=True) for item in self.known)
+        result = await method(request, self.anchor.group_id, copies)
+        if not isinstance(result, ResourceExpansion) or type(result.has_more) is not bool:
+            raise ValueError("来源未返回有效的分组结果")
+        self.has_more = result.has_more
+        return result.items[:_MAX_EXPANSION_ITEMS]
+
+
 async def _source_items(
-    source: RegisteredSource, request: SearchRequest, subscription: bool, anchor: Optional["_Expansion"],
-    known_ids: tuple[str, ...], group: Optional[SubscriptionGroup],
+    source: RegisteredSource, request: SearchRequest, subscription: bool, page: Optional[_Expansion],
+    group: Optional[SubscriptionGroup],
 ) -> Sequence[object]:
     """
-    订阅、频道和列表均须有对应的异步查询能力，不能回退到普通搜索。
+    分组补查和指定范围的订阅均须有对应的异步能力，不回退到普通搜索。
     """
+    if page is not None:
+        return await page.query(source, request)
     if group is not None:
         method = getattr(source.source, "search_group_subscription", None)
         if not inspect.iscoroutinefunction(method):
             return []
-        items = await method(request, group.kind, group.group_id)
+        items = await method(request, group.scope_id)
     elif subscription:
         method = getattr(source.source, "search_subscription", None)
         if not inspect.iscoroutinefunction(method):
             return []
         items = await method(request)
-    elif anchor is None:
-        items = await source.source.search(request)
-    elif _is_author(anchor):
-        method = getattr(source.source, "search_author", None)
-        if not inspect.iscoroutinefunction(method):
-            raise ValueError("来源未启用作者查询")
-        items = await method(request, anchor.author_id)
     else:
-        method = getattr(source.source, "search_playlist", None)
-        if not inspect.iscoroutinefunction(method):
-            raise ValueError("来源未启用列表查询")
-        items = await method(request, anchor.playlist_id, known_ids)
+        items = await source.source.search(request)
     if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
         raise ValueError("来源未返回候选序列")
-    return list(islice(items, _MAX_EXPANSION_ITEMS)) if anchor is not None else items
+    return items
 
 
-def _belongs(item: Resource, group: SubscriptionGroup) -> bool:
+def in_subscription_scope(item: Resource, group: SubscriptionGroup) -> bool:
     """
-    指定分组补缺只接受同一资源类型与真实来源成员，列表允许跨频道收录。
+    展示分组可以跨重载变化，只以同一资源类型和来源证明的长期范围筛选。
     """
-    if item.type_id != group.type_id:
-        return False
-    if group.kind == "author":
-        return item.author_id == group.group_id
-    return any(entry.id == group.group_id for entry in item.playlists)
+    return item.source_id == group.source_id and item.type_id == group.type_id and any(
+        member.visible and member.scope_id == group.scope_id for member in item.groups
+    )
 
 
 async def _search_source(
     registry: ResourceRegistry, source: RegisteredSource, request: SearchRequest, limit: asyncio.Semaphore,
-    *, subscription: bool, anchor: Optional["_Expansion"] = None, known_ids: tuple[str, ...] = (),
+    *, subscription: bool, page: Optional[_Expansion] = None,
     group: Optional[SubscriptionGroup] = None,
 ) -> list[Resource]:
     """
@@ -450,7 +462,7 @@ async def _search_source(
             if not registry.is_current(source):
                 return []
             with bind_plugin_instance(source.plugin_id):
-                items = await _source_items(source, request, subscription, anchor, known_ids, group)
+                items = await _source_items(source, request, subscription, page, group)
                 # 插件可能捕获取消后自行返回；逾期或已卸载的实例不再执行其属性校验器。
                 if deadline.expired():
                     raise TimeoutError
@@ -460,10 +472,10 @@ async def _search_source(
                 if subscription:
                     candidates = [item for item in candidates if automatic_resource(item)]
                     if group is not None:
-                        candidates = [item for item in candidates if _belongs(item, group)]
-                if anchor is not None:
+                        candidates = [item for item in candidates if in_subscription_scope(item, group)]
+                if page is not None:
                     candidates = [
-                        item for item in candidates if _in_group(item, anchor)
+                        item for item in candidates if _member(item, page.anchor)
                         and (not request.episodes or not item.episodes or request.episodes == item.episodes)
                     ]
                 available = _downloadable_types(registry, source, request, candidates)
@@ -473,7 +485,7 @@ async def _search_source(
                     return []
             if deadline.expired():
                 raise TimeoutError
-            return [_project(source, request, item, available, subscription=subscription, anchor=anchor)
+            return [_project(source, request, item, available, subscription=subscription, group=group)
                     for item in candidates]
     # 单个来源超时或失败不取消其它来源，调用方的取消仍向上传播。
     except Exception as error:  # noqa: BLE001
@@ -571,7 +583,7 @@ async def _search(
     return list(unique.values())
 
 
-def _in_scope(entry: "SearchContext", anchor: "_Expansion") -> bool:
+def _in_scope(entry: "SearchContext", anchor: "SearchGroupRequest") -> bool:
     """
     只使用同批注册、同资源类型、同剧同季的手动搜索快照，排除种子和非目标媒体。
     """
@@ -590,7 +602,7 @@ def _in_scope(entry: "SearchContext", anchor: "_Expansion") -> bool:
 
 
 def _resolve_request(
-    context: "SearchLastContextData", anchor: "_Expansion", row: Optional["SearchContext"],
+    context: "SearchLastContextData", anchor: "SearchGroupRequest", row: Optional["SearchContext"],
     *, require_open: bool = True,
 ) -> Optional[SearchRequest]:
     """
@@ -602,7 +614,8 @@ def _resolve_request(
         or params.get("media_source") != anchor.media_source or params.get("media_id") != anchor.media_id
         or params.get("type") not in ("", anchor.media_type)
         or params.get("season") not in ("", None, str(anchor.season))
-        or not row or not row.media_info or not row.resource or not _in_group(row.resource, anchor, require_open=require_open)
+        or not row or not row.media_info or not row.resource or not (member := _member(row.resource, anchor))
+        or not member.visible or (require_open and not member.expand_label)
     ):
         return None
     media = MediaInfo()
@@ -613,7 +626,7 @@ def _resolve_request(
 
 
 async def subscription_anchor(
-    owner: _SearchOwnerBase, user_id: int, anchor: "_Expansion", *, bind: bool,
+    owner: _SearchOwnerBase, user_id: int, anchor: "SearchGroupRequest", *, bind: bool,
 ) -> tuple[SubscriptionGroup, SearchRequest, str]:
     """
     从本人最近一次整季详情搜索恢复订阅目标及来源。查看和解除不依赖当前是否开启自动入库。
@@ -640,113 +653,126 @@ async def subscription_anchor(
                    if s.source_id == anchor.source_id and s.registration_id == anchor.registration_id), None)
     if not source or anchor.type_id not in source.types:
         raise ValueError("订阅来源已失效")
-    if bind and not _subscribable(source, item, request, _downloadable_types(
+    member = _member(item, anchor)
+    if not member or not member.visible or not member.scope_id:
+        raise ValueError("未提供可管理的订阅范围")
+    if bind and not _subscribable(source, member, available=item.type_id in _downloadable_types(
         owner.pluginmanager.resource_registry, source, request, [item],
     )):
         raise ValueError("来源不支持订阅")
-    if _is_author(anchor):
-        if item.playlists:
-            raise ValueError("已收录视频应按播放列表订阅")
-        return SubscriptionGroup(
-            plugin_id=source.plugin_id, source_id=item.source_id, type_id=item.type_id, kind="author",
-            group_id=anchor.author_id, title=item.author_name or anchor.author_id,
-        ), request, revision
-    playlist = next(p for p in item.playlists if p.id == anchor.playlist_id)
     return SubscriptionGroup(
-        plugin_id=source.plugin_id, source_id=item.source_id, type_id=item.type_id, kind="playlist",
-        group_id=playlist.id, title=playlist.title,
+        plugin_id=source.plugin_id, source_id=item.source_id, type_id=item.type_id,
+        scope_id=member.scope_id, title=member.title,
     ), request, revision
 
 
-def _playlist_states(rows: Iterable["SearchContext"]) -> dict[str, bool]:
+def _restricted(group: ResourceGroup, previous: Optional[ResourceGroup]) -> ResourceGroup:
     """
-    同一列表只要有一个可继续的成员就保留入口。
+    已有同组成员可以隐藏，但不能重新显示、替换订阅范围或放宽操作。
     """
-    states: dict[str, bool] = {}
-    for row in rows:
-        for group in row.resource.playlists if row.resource else ():
-            states[group.id] = states.get(group.id, False) or group.can_expand
-    return states
-
-
-def _add_playlists(current: Resource, item: Resource, anchor: "_Expansion") -> Optional[Resource]:
-    """
-    已有视频只增加收录关系，不覆盖作者、原有集号或授权。列表补查只接受尚未收录的成员。
-    """
-    if _is_author(anchor) and current.author_id != anchor.author_id:
-        return None
-    lists = {group.id: group for group in current.playlists}
-    for group in item.playlists:
-        if len(lists) < 20:
-            lists.setdefault(group.id, group)
-    if len(lists) == len(current.playlists):
-        return None
-    return current.model_copy(update={
-        "playlists": tuple(lists.values()), "can_subscribe": current.can_subscribe and item.can_subscribe,
+    if not previous or not group.visible:
+        return group
+    if not previous.visible:
+        return previous
+    return group.model_copy(update={
+        "scope_id": previous.scope_id,
+        "can_batch": group.can_batch and previous.can_batch,
+        "can_subscribe": group.can_subscribe and previous.can_subscribe and group.scope_id == previous.scope_id,
+        "expand_label": group.expand_label if previous.expand_label else None,
     })
 
 
-def _update_expansion(
-    item: Resource, anchor: "_Expansion", states: dict[str, bool],
-) -> Resource:
+def _group_limits(items: tuple[Resource, ...]) -> dict[str, ResourceGroup]:
     """
-    关闭已查询的频道，统一列表续读标记。补查附带的其他列表不得重开已结束的入口。
+    对可见成员取操作交集，避免来源利用另一个成员或返回顺序扩大已知组的权限。
     """
-    can_expand = item.can_expand and not (_is_author(anchor) and _in_group(item, anchor))
-    playlists = tuple(
-        group.model_copy(update={"can_expand": states[group.id]})
-        if group.can_expand != states.get(group.id, group.can_expand) else group
-        for group in item.playlists
-    )
-    return item.model_copy(update={"can_expand": can_expand, "playlists": playlists})
+    limits: dict[str, ResourceGroup] = {}
+    for item in items:
+        for group in item.groups:
+            if group.visible:
+                limits[group.id] = _restricted(group, limits.get(group.id))
+    return limits
+
+
+def _updated_groups(
+    item: Resource, current: Optional[Resource], limits: dict[str, ResourceGroup], retired: set[str],
+) -> tuple[ResourceGroup, ...]:
+    """
+    新分组接收来源的初始声明，已全数移除的旧组重新出现时仅展示。
+    """
+    previous = {group.id: group for group in current.groups} if current else {}
+    result = []
+    for group in item.groups:
+        if group.id in retired:
+            group = group.model_copy(update={
+                "scope_id": None, "expand_label": None, "can_subscribe": False, "can_batch": False,
+            })
+        else:
+            group = _restricted(_restricted(group, limits.get(group.id)), previous.get(group.id))
+            if group.visible:
+                limits[group.id] = group
+        result.append(group)
+    return tuple(result)
 
 
 def _merge_expansion(
-    context: "SearchLastContextData", anchor: "_Expansion", known: dict[str, "SearchContext"], items: list[Resource],
-) -> list["SearchContext"]:
+    context: "SearchLastContextData", page: _Expansion, known: dict[str, "SearchContext"], items: list[Resource],
+) -> "SearchGroupResult":
     """
-    保留已知视频身份。列表补查的下一页状态只由本次新增的列表成员决定，空结果也会关闭入口。
+    来源提交完整分组，已有候选仅更新分组。对同一组只允许收窄权限，关闭的组不能经其他补查重开。
     """
     from app.schemas.context import Context as SearchContext
+    from app.schemas.search import SearchGroupResult
 
-    row = known[anchor.resource_id]
-    states = _playlist_states(known.values())
+    row = known[page.anchor.resource_id]
+    limits = _group_limits(page.known)
+    original = set(limits)
+    anchor = page.anchor
+    scope = (anchor.registration_id, anchor.source_id, anchor.type_id, anchor.season)
+    retired = {entry[-1] for entry in context.retired_groups if entry[:-1] == scope}
+    label = limits[anchor.group_id].expand_label if page.has_more else None
     next_order = 1 + max(
         entry.resource.source_order or 0 for entry in context.results
-        if isinstance(entry, SearchContext) and entry.resource and entry.resource.source_id == anchor.source_id
+        if isinstance(entry, SearchContext) and entry.resource and entry.resource.source_id == page.anchor.source_id
     )
     changed: dict[str, "SearchContext"] = {}
     for item in sorted(items, key=lambda value: value.source_order or 0):
         entry = known.get(item.resource_id)
-        if entry is not None:
-            if not entry.resource or not (updated := _add_playlists(entry.resource, item, anchor)):
+        current = entry.resource if entry else None
+        groups = _updated_groups(item, current, limits, retired)
+        if entry and current:
+            if groups == current.groups:
                 continue
-            entry.resource = updated
+            entry.resource = current.model_copy(update={"groups": groups})
         else:
-            extra = item.model_copy(update={"source_order": next_order})
+            extra = item.model_copy(update={"source_order": next_order, "groups": groups})
             next_order += 1
             entry = row.model_copy(update={"resource": extra})
             known[item.resource_id] = entry
             context.results.append(entry)
         changed[item.resource_id] = entry
-    if not _is_author(anchor):
-        states[anchor.playlist_id] = _playlist_states(changed.values()).get(anchor.playlist_id, False)
     for cached in known.values():
-        if cached.resource:
-            cached.resource = _update_expansion(cached.resource, anchor, states)
-    return list(changed.values())
+        if cached.resource and (member := _member(cached.resource, page.anchor)) and member.visible:
+            groups = tuple(
+                group.model_copy(update={"expand_label": label}) if group.id == member.id else group
+                for group in cached.resource.groups
+            )
+            cached.resource = cached.resource.model_copy(update={"groups": groups})
+    remaining = {group.id for entry in known.values() if entry.resource for group in entry.resource.groups if group.visible}
+    context.retired_groups.extend((*scope, key) for key in sorted(original - remaining - retired))
+    return SearchGroupResult(items=list(changed.values()), has_more=page.has_more)
 
 
 async def expand_resources(
-    owner: _SearchOwnerBase, user_id: int, anchor: "_Expansion",
-) -> Optional[list["SearchContext"]]:
+    owner: _SearchOwnerBase, user_id: int, anchor: "SearchGroupRequest",
+) -> Optional["SearchGroupResult"]:
     """
-    仅为本人最新的电视剧搜索补充同一频道或播放列表的公开候选。来源失败或快照更新时保留已有记录。
+    仅为本人最新的电视剧搜索补充来源声明的分组成员。来源失败或快照更新时保留已有记录。
 
     :param owner: 提供当前来源注册表和用户搜索缓存的搜索链
     :param user_id: 已通过搜索权限检查的真实账号
     :param anchor: 最近结果中一条可展开记录的身份
-    :return: 新增或补充列表归属的候选，空列表表示无更新，失效或失败返回空值
+    :return: 新增或分组变化的候选及能否继续补查，失效或失败返回空值
     """
     from app.schemas.context import Context as SearchContext
 
@@ -768,11 +794,11 @@ async def expand_resources(
                        if item.source_id == anchor.source_id and item.registration_id == anchor.registration_id), None)
         if not source or anchor.type_id not in source.types:
             return None
-        known_ids = tuple(key for key, entry in known.items() if entry.resource and _in_group(entry.resource, anchor))
+        page = _Expansion(anchor, tuple(entry.resource for entry in known.values() if entry.resource))
         items = await _search_source(
-            registry, source, request, asyncio.Semaphore(1), subscription=False, anchor=anchor, known_ids=known_ids,
+            registry, source, request, asyncio.Semaphore(1), subscription=False, page=page,
         )
-        changed = _merge_expansion(context, anchor, known, items)
+        changed = _merge_expansion(context, page, known, items)
         saved = await state.async_save_context(
             user_id, context, expected=revision, current=lambda: registry.is_current(source),
         )

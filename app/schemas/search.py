@@ -13,7 +13,7 @@ from app.schemas.context import SubtitleInfo
 from app.schemas.context import TorrentInfo as TorrentInfo
 
 
-class _SearchResourceAnchor(BaseModel):
+class SearchGroupRequest(BaseModel):
     """
     本人最近搜索中的剧集资源锚点。查询参数和来源能力由宿主恢复。
     """
@@ -28,38 +28,24 @@ class _SearchResourceAnchor(BaseModel):
     type_id: str = Field(min_length=1, max_length=128, description="候选资源类型")
     resource_id: str = Field(min_length=1, max_length=256, description="来源内的稳定资源编号")
     registration_id: str = Field(min_length=1, max_length=128, description="搜索时宿主写入的来源注册批次")
+    group_id: str = Field(min_length=1, max_length=128, description="本次搜索中锚点候选所属的可见分组编号")
 
 
-class SearchAuthorRequest(_SearchResourceAnchor):
+class SearchGroupResult(BaseModel):
     """
-    在视频的真实发布频道内查询。
-    """
-
-    author_id: str = Field(min_length=1, max_length=128, description="锚点视频的真实发布作者编号")
-
-
-class SearchPlaylistRequest(_SearchResourceAnchor):
-    """
-    继续读取收录了该视频的指定播放列表。
+    返回新增或发生分组变化的已授权资源上下文，补查状态与本次是否有新增候选无关。
     """
 
-    playlist_id: str = Field(min_length=1, max_length=128, description="锚点视频所属的可继续读取的播放列表编号")
+    items: list[_Context] = Field(description="新增候选或需要更新分组的已有候选")
+    has_more: bool = Field(description="是否允许继续补查当前组")
 
 
-class ResourceAuthorSubscription(SearchAuthorRequest):
+class ResourceGroupSubscription(SearchGroupRequest):
     """
-    针对本人整季检索中未归入列表的真实发布频道执行订阅操作。
-    """
-
-    action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除该频道")
-
-
-class ResourcePlaylistSubscription(SearchPlaylistRequest):
-    """
-    针对本人整季检索中确切收录锚点视频的播放列表执行订阅操作。
+    针对本人整季搜索中可见分组的订阅请求。长期范围由宿主从快照恢复。
     """
 
-    action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除该列表")
+    action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除指定分组")
 
 
 class ResourceSubscriptionStatus(BaseModel):
@@ -70,10 +56,7 @@ class ResourceSubscriptionStatus(BaseModel):
     subscription_id: Optional[int] = Field(
         default=None, exclude_if=lambda value: value is None, description="活动订阅标识",
     )
-    kind: Optional[Literal["author", "playlist"]] = Field(
-        default=None, exclude_if=lambda value: value is None, description="已绑定的分组类型",
-    )
-    group_id: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="分组编号")
+    scope_id: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="已绑定的订阅范围")
     title: Optional[str] = Field(default=None, exclude_if=lambda value: value is None, description="分组名称")
 
 
@@ -165,6 +148,9 @@ class SearchLastContextData(BaseModel):
     params: dict[str, JsonData] = Field(default_factory=dict, description="请求参数")
     results: list[Union[_Context, SubtitleInfo]] = Field(default_factory=list, description="查询结果列表")
     diagnostics: Optional[SearchDiagnostics] = Field(default=None, description="当前用户最近完整搜索的诊断；未覆盖入口或未搜索时为 None")
+    retired_groups: list[tuple[str, str, str, int, str]] = Field(
+        default_factory=list, exclude=True, description="本次搜索中已消失的组，仅用于阻止移除后重新授权",
+    )
 
 
 class SearchRecommendStatusData(BaseModel):

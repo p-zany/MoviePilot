@@ -776,7 +776,7 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
 
 def test_group_subscription_requires_local_admin_and_strict_anchor(permission_api, monkeypatch):
     """
-    仅允许本人登录的本地管理员，锚点须严格二选一，不接收活动、账号或分组名称。
+    仅允许本人登录的本地管理员，锚点只接收展示分组编号，不接收活动、账号或分组名称。
     """
     client, user, _ = permission_api
     client.app.include_router(subscribe_endpoint.router, prefix="/subscribe")
@@ -790,7 +790,7 @@ def test_group_subscription_requires_local_admin_and_strict_anchor(permission_ap
     body = {
         "source_id": "demo", "type_id": "demo.video", "resource_id": "one", "registration_id": "batch",
         "media_source": "themoviedb", "media_id": "123", "media_type": "电视剧", "season": 1,
-        "action": "inspect", "playlist_id": "list",
+        "action": "inspect", "group_id": "voice",
     }
     operation = AsyncMock(return_value={})
     monkeypatch.setattr(subscribe_endpoint, "SubscribeChain", Mock())
@@ -801,7 +801,7 @@ def test_group_subscription_requires_local_admin_and_strict_anchor(permission_ap
     user.account_type = "channel"
     assert client.post(path, headers=headers, json=body).status_code == 403
     user.account_type = "local"
-    for extra in ({"author_id": "x"}, {"action": "create"}, {"title": "xx"}, {"subscription_id": 8},
+    for extra in ({"scope_id": "x"}, {"action": "create"}, {"title": "xx"}, {"subscription_id": 8},
                   {"user_id": user.id}, {"season": True}, {"activity_key": "a"}, {"episodes": [2]}):
         assert client.post(path, headers=headers, json={**body, **extra}).status_code == 422
     operation.assert_not_awaited()
@@ -899,30 +899,30 @@ def test_episode_search_requires_tv_season_and_positive_episode(permission_api, 
     search_endpoint.SearchChain.assert_not_called()
 
 
-@pytest.mark.parametrize("group", ["author", "playlist"])
-def test_expand_author_requires_personal_search_permission_and_anchor_only(permission_api, group):
+def test_expand_group_requires_personal_search_permission_and_anchor_only(permission_api):
     """
     展开权限与手动搜索相同，仅接受已认证账号的锚点，不接受网址、关键词、集号或指定用户。
     """
     client, user, _ = permission_api
     client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
-    expand = AsyncMock(return_value=[])
-    setattr(search_endpoint.SearchChain.return_value, f"search_resource_{group}", expand)
-    path = f"/search/resource/{group}"
+    data = {"items": [], "has_more": True}
+    expand = AsyncMock(return_value=data)
+    search_endpoint.SearchChain.return_value.search_resource_group = expand
+    path = "/search/resource/group"
     body = {
-        "source_id": "demo", "type_id": "demo.video", "resource_id": "first", f"{group}_id": "group",
+        "source_id": "demo", "type_id": "demo.video", "resource_id": "first", "group_id": "group",
         "media_source": "themoviedb", "media_type": "电视剧", "media_id": "123", "season": 0, "registration_id": "batch",
     }
     user.permissions = {}
     assert client.post(path, json=body).status_code == 403
     user.permissions = {"search": True}
     for extra in ({"episode": 2}, {"user_id": 17}, {"author_url": "https://demo.example.org"}, {"keyword": "test"},
-                  {"season": True}, {"media_type": "电影"}, {"registration_id": ""}, {f"{group}_id": ""},
-                  {"known_ids": ["a"]}, {"author_id": "a", "playlist_id": "b"}, {f"{group}_id": "x" * 129}):
+                  {"season": True}, {"media_type": "电影"}, {"registration_id": ""}, {"group_id": ""},
+                  {"scope_id": "a"}, {"known": ["a"]}, {"group_id": "x" * 129}):
         assert client.post(path, json={**body, **extra}).status_code == 422
     expand.assert_not_awaited()
     response = client.post(path, json=body)
-    assert response.json()["success"] and response.json()["data"] == []
+    assert response.json()["success"] and response.json()["data"] == data
     assert expand.await_args.args[0] == user.id and expand.await_args.args[1].model_dump() == body
     expand.return_value = None
     assert not client.post(path, json=body).json()["success"]

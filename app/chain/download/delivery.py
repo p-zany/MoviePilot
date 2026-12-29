@@ -1,5 +1,5 @@
 """
-将获取方交付的电影或电视剧单集 STRM 交给本地整理链，并核实落盘文件和历史归属。
+将获取方交付的电影或电视剧单集文件交给本地整理链，并核实落盘文件和历史归属。
 """
 
 import os
@@ -11,8 +11,8 @@ from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlsplit
 
+import app.chain.download.strm as delivery_format
 from app.application.chain.context import ChainRuntimeContext, get_chain_runtime_context
 from app.application.history import (
     DownloadFileWrite,
@@ -33,8 +33,6 @@ from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import MediaSource, MediaType
 
-_MAX_STRM_BYTES = 8192
-
 
 def _directory(path: Path) -> bool:
     """
@@ -46,27 +44,28 @@ def _directory(path: Path) -> bool:
     )
 
 
-def _read_strm(path: Path) -> bytes:
+def _read_file(path: Path) -> bytes:
     """
     有界读取无其他硬链接的普通文件。核实实际打开的文件，拒绝在检查后被替换的路径。
     """
     before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 < before.st_size <= _MAX_STRM_BYTES:
-        raise ValueError("STRM 文件不符合交付条件")
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 < before.st_size <= delivery_format.MAX_BYTES:
+        raise ValueError("交付文件不符合交付条件")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
         if not os.path.samestat(before, opened) or opened.st_nlink != 1:
-            raise ValueError("STRM 文件已变更")
-        content = stream.read(_MAX_STRM_BYTES + 1)
+            raise ValueError("交付文件已变更")
+        content = stream.read(delivery_format.MAX_BYTES + 1)
     if len(content) != before.st_size:
-        raise ValueError("STRM 文件长度已变更")
+        raise ValueError("交付文件长度已变更")
+    delivery_format.validate(content)
     return content
 
 
 def _staged(source: Path) -> bytes:
     """
-    本阶段只接收私有目录顶层的一个 STRM，禁止额外交付会被整理链一并处理的附件。
+    本阶段只接收私有目录顶层的一个文件，禁止额外交付会被整理链一并处理的附件。
     """
     folder = source.parent
     if not _directory(folder) or list(folder.iterdir()) != [source]:
@@ -74,16 +73,7 @@ def _staged(source: Path) -> bytes:
     info = folder.stat()
     if os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
         raise ValueError("暂存目录不属于当前进程或权限过宽")
-    data = _read_strm(source)
-    url = data.decode("utf-8").removesuffix("\n").removesuffix("\r")
-    parsed = urlsplit(url)
-    if (
-        not url.isprintable() or any(char.isspace() for char in url) or "\\" in url
-        or parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
-        or parsed.fragment or parsed.port == 0
-    ):
-        raise ValueError("STRM 必须是单行播放地址")
-    return data
+    return _read_file(source)
 
 
 def _check_target(library: Path, target: Path) -> None:
@@ -92,7 +82,7 @@ def _check_target(library: Path, target: Path) -> None:
     """
     if (
         not _directory(library) or not target.is_relative_to(library) or target == library
-        or target.suffix.lower() != ".strm" or not target.as_posix().isprintable()
+        or not delivery_format.accepts(target) or not target.as_posix().isprintable()
         or ".." in target.parts or target.resolve() != target
     ):
         raise ValueError("整理目标越出媒体库或路径无效")
@@ -155,7 +145,7 @@ def _check_episode_target(
     if not target.parent.exists():
         return
     for sibling in target.parent.iterdir():
-        if sibling.suffix.lower() not in extensions and sibling.suffix.lower() != ".strm":
+        if sibling.suffix.lower() not in extensions and not delivery_format.accepts(sibling):
             continue
         other = MetaInfoPath(sibling)
         # 个别命名的 E01-E03 只会识别出首集，覆盖检查额外保留明确的集号范围。
@@ -220,7 +210,7 @@ class _Delivery:
             raise ValueError("交付来源已变更")
         if target is not None:
             _check_target(self.library, target)
-            if _read_strm(target) != self.content:
+            if _read_file(target) != self.content:
                 raise ValueError("目标文件与交付内容不一致")
 
     def transfer(self, chain: ChainRuntimeContext, *, preview: bool) -> str | dict[str, Any]:
@@ -377,7 +367,7 @@ def deliver_resource(
     name = result.files[0]
     folder, library = Path(request.staging_dir), Path(library_root)
     if (
-        not is_current() or Path(name).name != name or Path(name).suffix.lower() != ".strm"
+        not is_current() or Path(name).name != name or not delivery_format.accepts(Path(name))
         or not name.isprintable() or not _directory(library)
         or folder.is_relative_to(library) or library.is_relative_to(folder)
     ):

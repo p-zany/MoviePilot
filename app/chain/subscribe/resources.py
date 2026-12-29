@@ -35,7 +35,7 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 
 if TYPE_CHECKING:
-    from app.schemas.search import ResourceAuthorSubscription, ResourcePlaylistSubscription, ResourceSubscriptionStatus
+    from app.schemas.search import ResourceGroupSubscription, ResourceSubscriptionStatus
 
 _GROUP_KEY = SystemConfigKey.SubscribeResourceGroups
 _group_guard = threading.Lock()
@@ -151,7 +151,7 @@ class _GroupChange:
     user_id: int
     username: str
     identity: str
-    anchor: "ResourceAuthorSubscription | ResourcePlaylistSubscription"
+    anchor: "ResourceGroupSubscription"
     group: SubscriptionGroup
     request: SearchRequest
     revision: str
@@ -307,8 +307,12 @@ class _GroupChange:
             group = await self._save(item, staged) if writing else _bound_group(item)
             if not group:
                 return ResourceSubscriptionStatus(subscription_id=item.id)
+            # 不同来源可独立使用相同的范围编号。跨来源切换只返回当前绑定标题用于确认。
+            same_source = (group.plugin_id, group.source_id, group.type_id) == (
+                self.group.plugin_id, self.group.source_id, self.group.type_id,
+            )
             return ResourceSubscriptionStatus(
-                subscription_id=item.id, kind=group.kind, group_id=group.group_id, title=group.title,
+                subscription_id=item.id, scope_id=group.scope_id if same_source else None, title=group.title,
             )
         finally:
             if writing:
@@ -318,7 +322,7 @@ class _GroupChange:
 
 async def manage_resource_group(
     owner: _SubscribeOwnerBase, create: Callable[..., Awaitable[tuple[Optional[int], str]]],
-    anchor: "ResourceAuthorSubscription | ResourcePlaylistSubscription", *,
+    anchor: "ResourceGroupSubscription", *,
     user_id: int, username: str, identity: str,
 ) -> "ResourceSubscriptionStatus":
     """
@@ -486,7 +490,7 @@ class _ResourceSearch:
             self.scan.execution.mark_download_started()
         with scoped_download_owner(self.target.subscribe.owner_identity):
             receipt = _dispatch(partial(
-                acquire_subscription_resource, candidate, registry=self.registry,
+                acquire_subscription_resource, candidate, registry=self.registry, group=self.group,
                 is_current=lambda: episode in self._missing(),
             ))
         if receipt:

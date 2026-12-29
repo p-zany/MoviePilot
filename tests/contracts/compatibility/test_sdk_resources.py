@@ -3,6 +3,7 @@
 """
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,13 +16,19 @@ from app.sdk.resources import (
     AcquisitionRequest,
     AcquisitionResult,
     AcquisitionStatus,
+    MediaSource,
+    MediaType,
     Resource,
     ResourceCapabilities,
-    ResourcePlaylist,
+    ResourceEpisode,
+    ResourceExpansion,
+    ResourceGroup,
     ResourceSchema,
+    ResourceSeason,
     ResourceSource,
     ResourceType,
     SearchRequest,
+    load_resource_season,
 )
 
 
@@ -106,7 +113,7 @@ def test_capabilities_are_optional_for_existing_plugins() -> None:
     """
     旧插件无需实现新方法，也不会默认声明任何资源能力。
     """
-    assert RESOURCE_EXTENSION_API_VERSION == 1
+    assert RESOURCE_EXTENSION_API_VERSION == 2
     base = sdk_plugin._PluginBase
     assert "get_capabilities" not in base.__abstractmethods__
     assert base.get_capabilities(Mock(spec=base)) is None
@@ -355,32 +362,72 @@ def test_attribute_serializer_cannot_change_candidate_shape() -> None:
         declared.validate_resource(Resource.model_validate(_CLIP))
 
 
-def test_resource_public_author_and_playlist_round_trip() -> None:
+def test_resource_public_groups_and_byline_round_trip() -> None:
     """
-    列表只记录收录关系。资源缓存允许安全公开链接，非法地址局部省略，元组和严格数值不放宽。
+    分组与署名独立。缓存只保留公开链接，隐藏和关闭状态、真实集号与严格数值均可往返。
     """
-    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "can_subscribe"}
+    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "byline", "byline_verified", "groups"}
     assert not fields.intersection(Resource(**_CLIP).model_dump())
-    safe = "https://video.example.org/playlist?list=demo"
+    safe = "https://video.example.org/catalog?id=demo"
+    group = ResourceGroup(
+        id="temporary", title="原声", label="配音", page_url=safe, link_label="查看", expand_label="更多",
+        can_batch=True, scope_id="original", can_subscribe=True,
+    )
     video = Resource(
         **_CLIP, match_level="possible", match_warning="未知集号", season=0, episode_choices=(2, 4),
-        season_episode_count=2, season_episode_numbers=(2, 4), library_episodes=(4,), can_subscribe=True,
-        author_id="real", author_name="作者", source_order=0, author_url="https://video.example.org/channel/real",
-        playlists=[{"id": "public", "title": "收录", "page_url": safe, "can_expand": True},
-                   {"id": "other", "title": "其他", "page_url": f"{safe}&token=private"}],
+        season_episode_count=2, season_episode_numbers=(2, 4), library_episodes=(4,),
+        byline="制作组", byline_verified=True, source_order=0,
+        groups=(group, ResourceGroup(id="proof", title="证明", label="来源", visible=False,
+                                     page_url=f"{safe}&token=private")),
     )
-    restored = Resource.model_validate_json(video.model_dump_json())
-    assert restored == video and isinstance(restored.playlists[0], ResourcePlaylist)
-    assert restored.playlists[0].page_url == safe and restored.playlists[1].page_url is None
-    assert restored.playlists[0].can_expand and not restored.can_expand
-    assert not restored.playlists[1].can_expand and "can_expand" not in restored.playlists[1].model_dump()
-    assert restored.author_id == "real" and restored.episode_choices == (2, 4)
-    for invalid in ({"author_id": " fake"}, {"source_order": -1}, {"match_level": "91%"},
-                    {"season_episode_numbers": (0,)}, {"library_episodes": (True,)}, {"can_subscribe": 1},
+    page = ResourceExpansion(items=(video,), has_more=True)
+    restored = ResourceExpansion.model_validate_json(page.model_dump_json())
+    assert restored == page and restored.has_more
+    first, proof = restored.items[0].groups
+    assert first.page_url == safe and first.scope_id == "original" and first.can_subscribe
+    assert not proof.visible and proof.page_url is None and not proof.can_batch and "expand_label" not in proof.model_dump()
+    assert video.byline_verified and video.byline == "制作组" and video.episode_choices == (2, 4)
+    for invalid in ({"byline": " fake"}, {"byline_verified": "true"}, {"source_order": -1}, {"match_level": "91%"},
+                    {"season_episode_numbers": (0,)}, {"library_episodes": (True,)}, {"can_subscribe": True},
                     {"season_episode_numbers": (1,) * 1001}, {"library_episodes": (1,) * 1001},
                     {"episode_choices": (False,)}, {"episode_choices": (0,)}, {"view_only": "true"},
                     {"season_episode_count": True}, {"season_episode_count": "2"}, {"season_episode_count": 0},
-                    {"playlists": [{"id": "public", "title": "收录", "can_expand": 1}]},
-                    {"playlists": [restored.playlists[0]] * 21}):
+                    {"groups": [{"id": "public", "title": "收录", "label": "配音", "can_batch": 1}]},
+                    {"groups": (group, group)}, {"groups": [group.model_copy(update={"id": str(i)}) for i in range(33)]},
+                    {"playlists": ()}, {"author_id": "old"}, {"can_expand": True}):
         with pytest.raises(ValidationError):
             Resource(**_CLIP, **invalid)
+
+
+def test_load_resource_season_preserves_real_numbers_and_matching_metadata(monkeypatch):
+    """
+    由 SDK 核实宿主的原始剧季信息，不允许来源直接依赖宿主识别对象。
+    """
+    show = SimpleNamespace(
+        type=MediaType.TV, media_source=MediaSource.TMDB, media_id="7", title="示例", episode_group=None,
+        original_title="Sample", en_title="Sample", names=("示例", "别名"), actors=[{"name": "甲"}],
+        year="1995", season_years={0: 1998},
+    )
+    source = SimpleNamespace(recognize_media=Mock(return_value=show))
+    rows = [SimpleNamespace(season_number=0, episode_number=n, name=None, air_date=None, runtime=45) for n in (4, 2)]
+    metadata = SimpleNamespace(tmdb_episodes=Mock(return_value=rows))
+    monkeypatch.setattr("app.chain.media.MediaChain", lambda: source)
+    monkeypatch.setattr("app.chain.tmdb.TmdbChain", lambda: metadata)
+    for identity in (("douban", "7", 0), ("themoviedb", "07", 0), ("themoviedb", "7", True)):
+        with pytest.raises(ValueError):
+            load_resource_season(*identity)
+    source.recognize_media.assert_not_called()
+    result = load_resource_season("themoviedb", "7", 0)
+    assert result == ResourceSeason(
+        title="示例", aliases=("Sample", "别名"), year=1995, lead="甲", season_year=1998,
+        episodes=tuple(ResourceEpisode(number=n, title=f"第 {n} 集", runtime=45) for n in (2, 4)),
+    )
+    source.recognize_media.assert_called_once_with(mtype=MediaType.TV, media_source=MediaSource.TMDB, media_id="7")
+    metadata.tmdb_episodes.assert_called_once_with(tmdbid=7, season=0)
+    for invalid in ([], rows * 2, [SimpleNamespace(season_number=1, episode_number=1)]):
+        metadata.tmdb_episodes.return_value = invalid
+        with pytest.raises(ValueError):
+            load_resource_season("themoviedb", "7", 0)
+    show.episode_group = "other"
+    with pytest.raises(ValueError, match="剧集组"):
+        load_resource_season("themoviedb", "7", 0)

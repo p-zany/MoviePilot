@@ -408,8 +408,11 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
   `page_url` 和 `thumbnail_url` 分别指向公开原始页面和缩略图，两者均可缺省。只使用返回的[公开 HTTPS 链接](rfcs/0001-resource-providers.md#来源和候选的展示信息)。
   这三个字段都不随下载请求提交。普通、流式、分页和本人最近搜索上下文共用这一表示。
 - `match_level` 为 `high`、`possible` 或 `low`，表示匹配程度。按来源顺序浏览时使用来源内的 `source_order`。
-  同剧同季按来源和 `author_id` 区分视频发布者，可展示 `author_name`、`author_url`。缺失稳定作者编号的条目单列。
-  `playlists` 包含收录视频的公开列表，每项提供 `id`、`title` 和可选的 `page_url`。列表可以收录不同作者的作品。
+  可用 `byline` 和 `byline_verified` 展示署名及认证状态。前端不解析来源专有的 `attributes`。
+- 手动剧集搜索可返回 `resource.groups`。按当前注册、来源、资源类型和剧季内的 `id` 聚合可见成员。
+  同一资源可加入多组，汇总仍按资源身份去重。无可见组时直接展示候选。
+  `label`、`title` 分别表示类别和名称，`page_url` 与 `link_label` 用于公开跳转。忽略 `visible=false` 的成员。
+  仅在组声明 `can_batch=true` 且能入库时，允许预览整季批量选集。每集仍独立核验和提交。
 - `season_episode_count` 是来源提供的全季集数，仅用于展示，未知时省略。集号可以不连续，选集以宿主核准的范围为准。
 - `resource.match_warning` 是来源提供的核对提示，电影和单集都应先核对原始页面。已明确的 `season`、`episodes` 不得修改。
   未识别集号时，仅允许用户从非空的 `episode_choices` 中选择一个集号。标记 `view_only` 的候选只能查看。
@@ -422,28 +425,23 @@ Web 分页模式在最终 `replace` 事件合并结果，预览和续页仍按�
 
 Web 端使用原有搜索权限，只能补查本人最近一次剧集详情搜索中的候选。展开已加载的视频无需调用接口。
 
-| 接口 | 锚点要求 | 请求体中的分组字段 |
-|---|---|---|
-| `POST /api/v1/search/resource/author` | 视频的 `resource.can_expand=true` | 真实发布者的 `author_id` |
-| `POST /api/v1/search/resource/playlist` | 视频的 `resource.playlists` 中指定列表的 `can_expand=true` | 该列表的 `playlist_id` |
+`POST /api/v1/search/resource/group` 仅接受具有 `expand_label` 的可见组。请求体传该组的 `group_id` 及锚点记录的
+`media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id` 和 `registration_id`。
+宿主从快照恢复检索目标、单集要求和同一范围内的候选。每个账号同时只能发起一次补查。
 
-请求体还须传锚点记录的 `media_source`、`media_type`、`media_id`、`season`、`source_id`、`type_id`、`resource_id` 和 `registration_id`。
-宿主从快照恢复检索目标、单集要求和该列表的全部已知视频编号。每个账号同时只能发起一次频道或列表补查。
-
-`success=true` 时，`data` 为新增或补充列表归属的候选上下文数组。按原视频身份合并，重复视频只更新 `playlists`，保留已有目标和交付权限。
-频道查询成功后关闭该频道的查询入口。列表补查只增加该列表的成员，允许跨频道。
-如果任一返回成员在该列表上标记 `can_expand=true`，则该列表所有成员均可继续读取，否则全部关闭。空数组表示本组查询结束。
+`success=true` 时，`data.items` 是新增或分组变化的候选上下文数组。按资源身份合并，同一候选只替换 `groups`，保留既有目标和交付权限。
+`data.has_more` 指明请求的组是否可继续补查，空数组也按此标记处理。其他组不随本组结束而关闭。
 失败保留已有候选，搜索被替换或来源重载后须使用新搜索结果。上述补查和下方的下载接口均未新增 Agent 操作。
 
 ### 剧季指定来源订阅
 
-`POST /api/v1/subscribe/resource/group` 仅允许本地管理员用本人网页登录令牌操作。请求体沿用上方补查的八项身份，另传 `action` 和分组字段。视频有播放列表时只能指定实际收录它的 `playlist_id`。没有列表时只能传该视频的 `author_id`。无需 `can_expand`，单集检索无权赋予整季授权。
+`POST /api/v1/subscribe/resource/group` 仅允许本地管理员用本人网页登录令牌操作。请求体沿用上方补查的八项身份和 `group_id`，另传 `action`。宿主读取可见组的稳定范围 `scope_id`，拒绝客户端自报范围。无需 `expand_label`。单集搜索不能授权整季。
 
 | `action` | 行为 |
 | --- | --- |
-| `inspect` | 只检查自己的剧季订阅。无订阅时 `data={}`，有订阅时含 `subscription_id`，已绑定时另有 `kind`（`author` 或 `playlist`）、`group_id` 和 `title`。 |
-| `bind` | 只在锚点声明 `can_subscribe=true` 且本人明确确认后，创建或复用同一剧季的普通订阅，并设置或更换唯一在线分组。 |
-| `unbind` | 当前绑定与本次确认的来源、类型、分组一致才解除。允许在候选不再声明 `can_subscribe` 时解除，保留普通订阅及原有管理员配置的自动来源规则。 |
+| `inspect` | 只检查自己的剧季订阅。无订阅时 `data={}`，有订阅时含 `subscription_id`，已绑定时另有 `title`。仅同一插件实例、来源和类型返回 `scope_id` 供核对当前范围。 |
+| `bind` | 只在可见组声明 `can_subscribe=true` 且本人明确确认后，创建或复用同一剧季的普通订阅，并设置或更换唯一在线分组。 |
+| `unbind` | 当前绑定与本次确认的来源、类型、分组一致才解除。只要保留 `scope_id`，即使组关闭 `can_subscribe` 仍可解除，保留普通订阅及原有管理员配置的自动来源规则。 |
 
 新建时先暂停，分组保存成功后启用。若中途失败，请检查订阅列表是否留下暂停记录。已有暂停、洗版、剧集组、指定站点、筛选及独立保存路径等规则不支持绑定。指定分组只限制站点检索后的在线补缺，失效时不会尝试其他在线来源。
 

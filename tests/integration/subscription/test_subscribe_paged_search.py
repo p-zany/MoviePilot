@@ -1090,7 +1090,7 @@ def subscription_group(resource_search, monkeypatch):
     使用真实订阅编排与内存持久化边界，模拟本人整季锚点和可原子修改的宿主配置。
     """
     from app.domain.resources import SearchRequest, SubscriptionGroup
-    from app.schemas.search import ResourceAuthorSubscription
+    from app.schemas.search import ResourceGroupSubscription
 
     scope = resource_search
     scope.current["value"] = replace(scope.current["value"], activity_key="active")
@@ -1110,30 +1110,30 @@ def subscription_group(resource_search, monkeypatch):
     config = SimpleNamespace(get=scope.storage.get, async_update_atomically=scope.save)
     monkeypatch.setattr(subscribe_resources, "get_configured_system_config", lambda: config)
     group = SubscriptionGroup(
-        plugin_id="Demo", source_id="online", type_id="test.video", kind="author", group_id="one", title="频道",
+        plugin_id="Demo", source_id="online", type_id="test.video", scope_id="voice-one", title="配音",
     )
     context = SearchRequest(query="Example Show", media_id="1", media_type="电视剧", media_source="themoviedb", season=1)
-    anchor = ResourceAuthorSubscription(
+    anchor = ResourceGroupSubscription(
         media_id="1", media_type="电视剧", media_source="themoviedb", season=1, source_id="online",
-        type_id="test.video", resource_id="first", registration_id="batch", author_id="one", action="bind",
+        type_id="test.video", resource_id="first", registration_id="batch", group_id="one", action="bind",
     )
 
     async def resolve(_user, request, *, bind):
         """
-        分组归属已由搜索层测试，此处仅更换稳定的频道编号。
+        分组归属已由搜索层测试，此处仅更换不同于展示编号的订阅范围。
         """
         assert bind == (request.action == "bind")
-        return group.model_copy(update={"group_id": request.author_id}), context, "revision"
+        return group.model_copy(update={"scope_id": "voice-" + request.group_id}), context, "revision"
 
     monkeypatch.setattr(subscribe_resources, "SearchChain", lambda: SimpleNamespace(resource_subscription_anchor=resolve))
     scope.create = AsyncMock()
 
-    async def apply(action="bind", author_id="one"):
+    async def apply(action="bind", group_id="one"):
         """
         模拟网页管理员从确认框提交。
         """
         return await subscribe_resources.manage_resource_group(
-            scope.chain, scope.create, anchor.model_copy(update={"action": action, "author_id": author_id}),
+            scope.chain, scope.create, anchor.model_copy(update={"action": action, "group_id": group_id}),
             user_id=1, username="admin", identity="account",
         )
 
@@ -1148,16 +1148,25 @@ async def test_group_switch_revokes_old_scan_and_unbind_preserves_subscription(s
     """
     scope = subscription_group
     assert (await scope.apply("inspect")).model_dump() == {"subscription_id": 31}
-    assert (await scope.apply()).group_id == "one"
+    assert (await scope.apply()).scope_id == "voice-one"
     assert set(scope.storage[SystemConfigKey.SubscribeResourceGroups]) == {"active"}
-    assert (await scope.apply("inspect")).group_id == "one"
+    assert (await scope.apply("inspect")).scope_id == "voice-one"
+    bound = scope.storage[SystemConfigKey.SubscribeResourceGroups]["active"]["group"]
+    for field in ("plugin_id", "source_id", "type_id"):
+        previous = bound[field]
+        bound[field] = "other"
+        status = await scope.apply("inspect")
+        assert status.title == "配音" and "scope_id" not in status.model_dump()
+        with pytest.raises(ValueError):
+            await scope.apply("unbind")
+        bound[field] = previous
 
     async def change(*_, **kwargs):
         """
-        让首次扫描在获取候选时切换频道，后续不能提交旧频道的结果。
+        让首次扫描在获取候选时切换分组，后续不能提交旧分组的结果。
         """
-        assert kwargs["group"].group_id == "one"
-        assert (await scope.apply("bind", "two")).group_id == "two"
+        assert kwargs["group"].scope_id == "voice-one"
+        assert (await scope.apply("bind", "two")).scope_id == "voice-two"
         return [_version(1)]
 
     scope.lookup.side_effect = change
@@ -1165,10 +1174,10 @@ async def test_group_switch_revokes_old_scan_and_unbind_preserves_subscription(s
     scope.delivery.assert_not_awaited()
     with pytest.raises(ValueError):
         await scope.apply("unbind")
-    assert (await scope.apply("inspect")).group_id == "two"
+    assert (await scope.apply("inspect")).scope_id == "voice-two"
     old = scope.current["value"]
     scope.current["value"] = replace(old, activity_key="new")
-    assert (await scope.apply("inspect")).group_id is None
+    assert (await scope.apply("inspect")).scope_id is None
     scope.current["value"] = old
     assert (await scope.apply("unbind", "two")).model_dump() == {"subscription_id": 31}
     assert scope.storage[SystemConfigKey.SubscribeResourceGroups] == {}
@@ -1205,7 +1214,7 @@ async def test_group_creation_starts_paused_and_activates_only_after_commit(subs
         await _run_resource_search(scope)
         scope.lookup.assert_not_awaited()
     else:
-        assert (await scope.apply()).group_id == "one"
+        assert (await scope.apply()).scope_id == "voice-one"
         assert scope.current["value"].state == "N"
 
 
@@ -1242,10 +1251,11 @@ async def test_subscription_retries_only_unconfirmed_episodes(resource_search):
     receipts = iter(["resource:first", None, "resource:second"])
     owners = []
 
-    async def deliver(_candidate, *, registry, is_current):
+    async def deliver(_candidate, *, registry, is_current, group):
         """
         在工作线程复核提交是否仍获授权，并保留每次调用时的宿主身份。
         """
+        assert group is None
         owners.append((get_download_owner(), await asyncio.to_thread(is_current)))
         return next(receipts)
 

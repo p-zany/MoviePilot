@@ -427,6 +427,32 @@ async def test_manual_and_subscription_share_episode_identity_and_verified_desti
 
 
 @pytest.mark.asyncio
+async def test_scoped_delivery_requires_registration_and_scope_but_no_generic_subscription(movie):
+    """
+    只支持指定范围的来源可以交付，但不得被普通订阅或不同的实例和范围调用。
+    """
+    from app.domain.resources import ResourceGroup, SubscriptionGroup
+
+    scope = SubscriptionGroup(
+        plugin_id="Demo", source_id="demo", type_id="demo.video", scope_id="voice-en", title="原声",
+    )
+    proof = ResourceGroup(id="temporary", label="配音", title="原声", scope_id="voice-en")
+    candidate = movie.row.resource.model_copy(update={
+        "can_download": True, "media_type": "电视剧", "season": 1, "episodes": (1,), "groups": (proof,),
+    })
+    movie.capabilities.sources[0].search_group_subscription = AsyncMock()
+    for group in (None, scope.model_copy(update={"scope_id": "other"}), scope.model_copy(update={"plugin_id": "other"})):
+        assert not await acquisition.acquire_subscription_resource(
+            candidate, registry=movie.registry, is_current=lambda: True, group=group,
+        )
+    movie.provider.acquire.assert_not_awaited()
+    assert await acquisition.acquire_subscription_resource(
+        candidate, registry=movie.registry, is_current=lambda: True, group=scope,
+    )
+    assert not movie.provider.acquire.await_args.args[0].resource.groups
+
+
+@pytest.mark.asyncio
 async def test_subscription_requires_permission_and_stops_before_revoked_delivery(movie) -> None:
     """
     未授权、未明确启用和暂停的订阅均不发起交付，获取期间撤销授权不能提交播放绑定。
@@ -536,7 +562,7 @@ async def test_manual_movie_requires_exact_confirmation_and_remains_private(movi
     核对状态取自最近一次搜索。只读和不可下载优先，确认不能让疑似结果进入订阅。
     """
     candidate = movie.row.resource.model_copy(update={
-        "match_warning": "年份不同", "match_level": "possible", "source_order": 0, "author_id": "creator",
+        "match_warning": "年份不同", "match_level": "possible", "source_order": 0, "byline": "creator",
     })
     movie.capabilities.sources[0].search_subscription = AsyncMock()
     confirmed = ResourceDownloadRequest(**_SELECTION.model_dump(), confirm_match=True)
@@ -554,7 +580,7 @@ async def test_manual_movie_requires_exact_confirmation_and_remains_private(movi
     delivered = await _submit(confirmed)
     request = movie.provider.acquire.await_args.args[0]
     assert delivered and delivered == f"resource:{request.request_id}"
-    assert {"author_id", "source_order", "match_warning", "match_level"}.isdisjoint(request.resource.model_dump())
+    assert {"byline", "source_order", "match_warning", "match_level"}.isdisjoint(request.resource.model_dump())
 
 
 @pytest.mark.asyncio
@@ -562,7 +588,7 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     """
     用户的人工选集必须命中已核实的本季范围。已知集号、过期或只读候选不能重新绑定。
     """
-    from app.domain.resources import ResourcePlaylist
+    from app.domain.resources import ResourceGroup
 
     selection = ResourceDownloadRequest(
         **{**_SELECTION.model_dump(), "media_type": "电视剧"}, season=0, episodes=(2,), confirm_match=True,
@@ -571,8 +597,8 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     movie.row.media_info.type = "电视剧"
     candidate = movie.row.resource.model_copy(update={
         "media_type": "电视剧", "season": 0, "episode_choices": (2, 5), "match_warning": "集号未知",
-        "season_episode_numbers": (2, 5), "library_episodes": (5,), "can_subscribe": True,
-        "season_episode_count": 32, "playlists": (ResourcePlaylist(id="list", title="剧集", can_expand=True),),
+        "season_episode_numbers": (2, 5), "library_episodes": (5,), "byline": "工作室", "byline_verified": True,
+        "season_episode_count": 32, "groups": (ResourceGroup(id="en", title="英配", label="语言", expand_label="更多"),),
     })
     movie.row.resource = candidate
     assert await _submit(selection.model_copy(update={"episodes": (3,)})) is None
@@ -588,9 +614,9 @@ async def test_only_explicit_permitted_choice_reaches_provider(movie):
     delivered = await _submit(selection)
     request = movie.provider.acquire.await_args.args[0]
     assert delivered and request.resource.episodes == (2,) and not request.resource.episode_choices
-    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "can_subscribe"}
+    fields = {"season_episode_count", "season_episode_numbers", "library_episodes", "byline", "byline_verified"}
     assert not fields.intersection(request.resource.model_dump())
-    assert not request.resource.playlists and movie.row.resource.playlists[0].can_expand
+    assert not request.resource.groups and movie.row.resource.groups[0].expand_label
     assert movie.row.resource.season_episode_count == 32
     assert movie.row.resource.episodes == () and movie.row.resource.episode_choices == (2, 5)
     movie.row.resource = candidate.model_copy(update={"episode_choices": (), "episodes": (2,)})

@@ -99,8 +99,7 @@ from app.schemas.common import IdData as _SchemaIdData
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
-from app.schemas.search import ResourceAuthorSubscription as _SchemaResourceAuthorSubscription
-from app.schemas.search import ResourcePlaylistSubscription as _SchemaResourcePlaylistSubscription
+from app.schemas.search import ResourceGroupSubscription as _SchemaResourceGroupSubscription
 from app.schemas.search import ResourceSubscriptionStatus as _SchemaResourceSubscriptionStatus
 from app.schemas.subscribe import SubscrbieInfo as _SchemaSubscrbieInfo
 from app.schemas.subscribe import Subscribe as _SchemaSubscribe
@@ -334,13 +333,13 @@ async def list_subscribes(
     response_model=_SchemaResponse[_SchemaResourceSubscriptionStatus],
 )
 async def subscribe_resource_group(
-    anchor: _SchemaResourceAuthorSubscription | _SchemaResourcePlaylistSubscription,
+    anchor: _SchemaResourceGroupSubscription,
     current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
 ) -> Any:
     """
     仅限本人网页管理员。绑定会创建或复用本人的普通剧季订阅，解除保留订阅并恢复来源原有自动规则。
 
-    :param anchor: 本人最近整季搜索中的频道或列表锚点及操作，绑定或切换前由用户明确确认
+    :param anchor: 本人最近整季搜索中的可见分组锚点及操作，绑定或切换前由用户明确确认
     :param current_user: 宿主核实的本地管理员
     :return: 仅公开本人订阅编号和当前分组信息；无订阅时返回空对象
     """

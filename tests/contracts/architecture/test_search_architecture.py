@@ -33,6 +33,7 @@ EXPECTED_SEARCH_MODULES = {
     "recommend.py",
     "resources.py",
     "result.py",
+    "season.py",
     "site.py",
     "subtitle.py",
     "title.py",

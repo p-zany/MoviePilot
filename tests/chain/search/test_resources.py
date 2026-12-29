@@ -11,7 +11,14 @@ from pydantic import Field, JsonValue
 
 from app.chain.search import resources
 from app.domain.context import Context, MediaInfo, TorrentInfo
-from app.domain.resources import Resource, ResourceCapabilities, ResourceSchema, ResourceType, SearchRequest
+from app.domain.resources import (
+    Resource,
+    ResourceCapabilities,
+    ResourceGroup,
+    ResourceSchema,
+    ResourceType,
+    SearchRequest,
+)
 from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.schemas.types import MediaSource, MediaType
 
@@ -450,48 +457,51 @@ async def test_episode_details_preserve_scope_and_separate_manual_and_subscripti
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["author", "playlist"])
-async def test_group_subscription_checks_plugin_and_membership_without_fallback(kind):
+@pytest.mark.parametrize("generic", [False, True])
+async def test_group_subscription_checks_plugin_and_membership_without_fallback(generic):
     """
     指定订阅只调用对应实例的分组能力，二次核对真实成员，禁止回退普通订阅或手动检索。
     """
-    from app.domain.resources import ResourcePlaylist, SubscriptionGroup
+    from app.domain.resources import SubscriptionGroup
 
     media = _movie()
     media.type = MediaType.TV
+    voice = ResourceGroup(id="en", title="英语", label="配音", scope_id="original", can_subscribe=True, can_batch=True)
     item = _video().model_copy(update={
-        "media_type": "电视剧", "season": 0, "episodes": (2,), "author_id": "channel",
-        "playlists": (ResourcePlaylist(id="list", title="剧集"),) if kind == "playlist" else (),
-        "can_subscribe": True, "library_episodes": (1,), "season_episode_numbers": (1, 2),
+        "media_type": "电视剧", "season": 0, "episodes": (2,), "groups": (voice,),
+        "library_episodes": (1,), "season_episode_numbers": (1, 2),
     })
     source, other = _source("first", item), _source("other")
-    source.search_subscription = other.search_subscription = AsyncMock(return_value=[item])
+    if generic:
+        source.search_subscription = AsyncMock(return_value=[item])
     other.search_group_subscription = AsyncMock(return_value=[])
     source.search_group_subscription = AsyncMock(return_value=[
-        item, item.model_copy(update={"resource_id": "wrong", "author_id": "foreign", "playlists": ()}),
+        item.model_copy(update={"groups": (voice.model_copy(update={"id": "new-name"}),)}),
+        item.model_copy(update={"resource_id": "wrong", "groups": (voice.model_copy(update={"scope_id": "dub"}),)}),
+        item.model_copy(update={"resource_id": "hidden", "groups": (voice.model_copy(update={"visible": False}),)}),
         item.model_copy(update={"resource_id": "low", "match_level": "low"}),
     ])
     registry = ResourceRegistry()
     registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source, other), providers=(_provider(),)))
     manual, = await resources.search_resources(media, registry=registry)
-    assert manual.can_subscribe and manual.library_episodes == (1,) and manual.season_episode_numbers == (1, 2)
+    assert manual.groups == (voice,) and manual.library_episodes == (1,) and manual.season_episode_numbers == (1, 2)
     single, = await resources.search_resources(media, registry=registry, season=0, episodes=(2,))
-    assert not single.can_subscribe
+    assert not single.groups[0].can_subscribe and not single.groups[0].can_batch and not single.groups[0].scope_id
     group = SubscriptionGroup(
-        plugin_id="Demo", source_id="first", type_id="demo.video", kind=kind, title="节目",
-        group_id="list" if kind == "playlist" else "channel",
+        plugin_id="Demo", source_id="first", type_id="demo.video", scope_id="original", title="节目",
     )
     query = {"season": 0, "episodes": (2,), "registry": registry}
     result, = await resources.search_subscription_resources(media, group=group, **query)
     assert result.resource_id == "one" and result.can_download
-    assert not result.can_subscribe and not result.library_episodes and not result.season_episode_numbers
-    assert source.search_group_subscription.await_args.args[1:] == (group.kind, group.group_id)
+    assert result.groups[0].id == "new-name" and not result.library_episodes and not result.season_episode_numbers
+    assert source.search_group_subscription.await_args.args[1:] == (group.scope_id,)
     stale = group.model_copy(update={"plugin_id": "Different"})
     assert not await resources.search_subscription_resources(media, group=stale, **query)
     source.search_group_subscription.assert_awaited_once()
     del source.search_group_subscription
     assert not await resources.search_subscription_resources(media, group=group, **query)
-    source.search_subscription.assert_not_awaited()
+    if generic:
+        source.search_subscription.assert_not_awaited()
     other.search_group_subscription.assert_not_awaited()
     assert source.search.await_count == 2
 
@@ -542,32 +552,38 @@ async def test_single_episode_search_keeps_only_target_or_readonly_warning() -> 
 
 
 @pytest.mark.asyncio
-async def test_playlist_capability_is_independent_and_only_projected_for_manual_tv() -> None:
+async def test_group_capability_is_independent_and_only_projected_for_manual_tv() -> None:
     """
-    只有真实异步列表能力和精确剧集搜索才允许补读，不要求存在发布者，也不向订阅授予入口。
+    只有异步分组能力和精确剧集搜索可补查，隐藏成员不能授权操作。
     """
-    from app.domain.resources import ResourcePlaylist
-
     media = _movie()
     media.type = MediaType.TV
-    group = ResourcePlaylist(id="list", title="剧集", can_expand=True)
+    group = ResourceGroup(
+        id="en", title="原声", label="配音", expand_label="更多", scope_id="audio", can_batch=True, can_subscribe=True,
+    )
     item = _video().model_copy(update={
-        "media_type": "电视剧", "season": 0, "episodes": (2,), "can_expand": True, "playlists": (group,),
+        "media_type": "电视剧", "season": 0, "episodes": (2,),
+        "groups": (group, group.model_copy(update={"id": "proof", "visible": False})),
     })
     source = _source("first", item)
-    source.search_playlist = Mock()
+    source.expand_group = Mock()
     source.search_subscription = AsyncMock(return_value=[item])
     registry = ResourceRegistry()
     registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
     readonly, = await resources.search_resources(media, registry=registry)
-    assert not readonly.playlists[0].can_expand and group.can_expand
-    source.search_playlist = AsyncMock()
+    assert not readonly.groups[0].expand_label and not readonly.groups[0].can_subscribe
+    assert readonly.groups[0].scope_id == "audio" and group.expand_label
+    source.expand_group = AsyncMock()
+    source.search_group_subscription = AsyncMock()
     manual, = await resources.search_resources(media, registry=registry)
-    assert not manual.can_expand and manual.playlists[0].can_expand
+    visible, proof = manual.groups
+    assert visible == group
+    assert not proof.visible and not proof.scope_id and not proof.expand_label
+    assert not proof.can_batch and not proof.can_subscribe
     keyword, = await resources.search_resources(media, raw_title=True, registry=registry)
     auto, = await resources.search_subscription_resources(media, season=0, episodes=(2,), registry=registry)
-    assert not keyword.playlists[0].can_expand and not auto.playlists[0].can_expand
-    source.search_playlist.assert_not_awaited()
+    assert not keyword.groups and not auto.groups
+    source.expand_group.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -579,7 +595,8 @@ async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_su
     media.type = MediaType.TV
     unknown = _video().model_copy(update={
         "media_type": "电视剧", "season": 0, "season_episode_count": 2, "episode_choices": (1, 2, 3, 5),
-        "match_warning": "未知集号", "match_level": "possible", "can_expand": True, "author_id": "a",
+        "match_warning": "未知集号", "match_level": "possible",
+        "groups": (ResourceGroup(id="a", title="原声", label="配音", expand_label="更多"),),
     })
     conflict = unknown.model_copy(update={"resource_id": "conflict", "view_only": True, "episodes": (4,)})
     source = _source("first", unknown, conflict)
@@ -592,13 +609,13 @@ async def test_unknown_episodes_require_real_numbers_and_remain_separate_from_su
     fetch.assert_not_awaited()
     selected, read = await resources.search_resources(media, season=0, episodes=(2,), registry=registry)
     assert selected.season_episode_count == 2
-    assert selected.episode_choices == (2,) and selected.can_download and not selected.can_expand
+    assert selected.episode_choices == (2,) and selected.can_download and not selected.groups[0].expand_label
     assert read.view_only and not read.can_download and not read.episode_choices
     fetch.assert_awaited_once_with(tmdbid=123, season=0)
-    source.search_author = AsyncMock()
+    source.expand_group = AsyncMock()
     selected, _ = await resources.search_resources(media, registry=registry)
     # 两集的编号可以是 2 和 5，不能用总数推断合法集号。
-    assert selected.episode_choices == (2, 5) and selected.can_expand
+    assert selected.episode_choices == (2, 5) and selected.groups[0].expand_label
     fetch.return_value *= 2
     selected, _ = await resources.search_resources(media, season=0, registry=registry)
     assert selected.view_only and not selected.can_download and not selected.episode_choices
