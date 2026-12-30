@@ -303,7 +303,9 @@ class SubscriptionSearchTaskRunner:
                 execution_context=execution_context,
             )
             system_stopped = self.stop_state.is_system_stopped
-            cancel_requested = False if system_stopped else execution_context.is_cancel_requested()
+            # 已完成对账并归档的订阅不再有活动记录，仍须尊重显式批次取消。
+            archived = current is None and execution_context.incremental_search and execution_context.scan_finished
+            cancel_requested = not system_stopped and (cancelled() if archived else execution_context.is_cancel_requested())
             subscription_id, outcome, reason = finish_returned_search_task(
                 queue=self.queue,
                 task_id=task_id,

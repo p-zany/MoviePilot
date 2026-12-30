@@ -27,11 +27,13 @@ from app.chain.search.facade import SearchChain
 from app.chain.search.provider import SearchProviderOwner
 from app.chain.subscribe import search as subscribe_search
 from app.chain.subscribe.facade import SubscribeChain
+from app.chain.subscribe.metadata import SubscriptionSearchTarget
 from app.chain.subscribe.online import enqueue_online_refresh
 from app.chain.subscribe.search import _search_task_available_at
 from app.db.adapters.subscriptionsearch import TransactionalSubscriptionSearchRepository
 from app.db.base import Base
 from app.db.models.subscriptionsearch import SubscriptionSearchTask
+from app.domain.context import MediaInfo
 from app.modules.indexer import IndexerModule
 from app.runtime.cache import FileCache
 from app.schemas.types import MediaType
@@ -1435,3 +1437,58 @@ def test_online_refresh_does_not_change_last_full_search(tmp_path, monkeypatch):
     chain.resume_search_queue()
     target.assert_called_once()
     apply_update.assert_not_called()
+
+
+@pytest.mark.parametrize(("end", "expected"), [
+    ("archived", "completed"), ("partial", "completed"), ("deleted", "cancelled"),
+    ("paused", "cancelled"), ("cancelled", "cancelled"), ("stopped", "queued"),
+])
+def test_online_archive_keeps_success_without_masking_interrupted_scans(tmp_path, monkeypatch, end, expected):
+    """
+    在线提交后正常归档或继续等待均不应出现取消原因，中途删除、暂停、取消及停机保留原有语义。
+    """
+    item = _online_item()
+    chain, _ = _online_chain(tmp_path, monkeypatch, [item])
+    chain.stop_state = SimpleNamespace(is_system_stopped=False)
+    queue = chain.subscription_search_repository
+    active = chain.subscription_repository._subscribes
+    target = SubscriptionSearchTarget(
+        item, SimpleNamespace(type=MediaType.MOVIE), MediaInfo(type=MediaType.MOVIE, title=item.name), {}, "tmdb:1",
+    )
+    monkeypatch.setattr(subscribe_search, "MediaChain", Mock())
+    monkeypatch.setattr(subscribe_search, "DownloadChain", Mock())
+    monkeypatch.setattr(subscribe_search, "prepare_search_target", Mock(return_value=target))
+    monkeypatch.setattr(chain, "reconcile_pending_downloads", None)
+    monkeypatch.setattr(chain, "resolve_subscribe_missing", Mock(return_value=(end == "archived", {})))
+    archive = Mock(side_effect=lambda **_kwargs: active.pop(item.id))
+    monkeypatch.setattr(chain, "_SubscribeChain__finish_subscribe", archive)
+
+    def submit(_owner, _target, _search, _download, execution, _sites):
+        """
+        在实际分页与任务收尾之间模拟一次提交及用户或系统发出的停止信号。
+        """
+        execution.mark_download_started()
+        execution.refresh_attempts["fast"] = True
+        if end == "deleted":
+            active.pop(item.id)
+        elif end == "paused":
+            active[item.id] = replace(item, state="S")
+        elif end == "cancelled":
+            with queue._session_factory() as session:
+                batch_id = session.query(SubscriptionSearchTask).one().batch_id
+            assert queue.request_cancel(batch_id)
+        elif end == "stopped":
+            chain.stop_state.is_system_stopped = True
+
+    monkeypatch.setattr("app.chain.subscribe.resources.run_subscription_sources", submit)
+    chain.resume_search_queue(limit=1)
+    with queue._session_factory() as session:
+        task = session.query(SubscriptionSearchTask).one()
+        assert task.state == expected
+        assert task.last_error is None
+        batch = queue.get_batch(task.batch_id)
+    assert archive.called is (end == "archived")
+    assert batch.finished_count == int(expected == "completed")
+    assert batch.cancelled_count == int(expected == "cancelled")
+    if end == "partial":
+        assert active[item.id].state == "R"

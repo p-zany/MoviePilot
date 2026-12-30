@@ -83,25 +83,28 @@ _NEW_SUBSCRIPTION_EDIT_SECONDS = 60
 
 
 def _finish_paged_subscription(owner: _SubscribeOwnerBase, subscribe: SubscriptionSnapshot,
-                               target: SubscriptionSearchTarget) -> None:
+                               target: SubscriptionSearchTarget) -> bool:
     """
     按当前订阅对账缺集，不回写搜索开始时的总集数；显式补搜暂停后仍正常结算。
+
+    :return: 本轮对账是否已确认目标齐全；是否归档仍以结算后活动记录为准
     """
     current = owner.subscription_repository.get(subscribe.id)
     if current is None or owner._SubscribeChain__candidate_contract_changed(subscribe, current):
-        return
+        return False
     try:
         exists, missing = owner.resolve_subscribe_missing(
             subscribe=current, meta=target.meta, mediainfo=target.media, mediakey=target.media_key)
     except MediaServerQueryError as err:
         # 媒体库查询失败时缺集未知，不结算完成状态，下一轮重新对账。
         logger.warning(f"订阅《{subscribe.name}》媒体库查询失败，本轮不结算完成状态：{err}")
-        return
+        return False
     if target.media.type == MediaType.TV and not exists and not missing:
         # 元数据缺失也可能得到空映射，不得拿未知状态完成订阅。
-        return
+        return False
     owner.finish_subscribe_or_not(subscribe=current, meta=target.meta, mediainfo=target.media,
                                   downloads=[], lefts=missing, force=exists)
+    return bool(exists)
 
 
 def _subscription_search_strategy(best_version: bool) -> str:
@@ -318,13 +321,17 @@ def _process_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscript
         partial(_run_site_search, owner, subscribe, searchchain, target, rule_key, execution_context,
                 download_chain, target_key),
     )
-    if not runtime_stop_state.is_system_stopped and not (execution_context and execution_context.should_stop()):
-        _finish_paged_subscription(owner, subscribe, target)
+    # 先确认扫描正常结束。完成事务会移除活动订阅，事后再用缺行判定取消会误伤正常归档。
+    scanned = not runtime_stop_state.is_system_stopped and not (execution_context and execution_context.should_stop())
+    complete = scanned and _finish_paged_subscription(owner, subscribe, target)
+    current = cast(Optional[SubscriptionSnapshot], owner.subscription_repository.get(subscribe.id))
     if execution_context:
-        execution_context.scan_finished = not execution_context.should_stop() and not runtime_stop_state.is_system_stopped
+        execution_context.scan_finished = complete if current is None else (
+            scanned and not execution_context.should_stop() and not runtime_stop_state.is_system_stopped
+        )
         execution_context.result_message = (scan.cooldown_text() or None) if scan else None
         execution_context.report_phase("finished")
-    return cast(Optional[SubscriptionSnapshot], owner.subscription_repository.get(subscribe.id))
+    return current
 
 
 def _run_site_search(
