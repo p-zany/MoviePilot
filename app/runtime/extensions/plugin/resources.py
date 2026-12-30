@@ -70,6 +70,13 @@ class RegisteredSource:
     types: Mapping[str, ResourceType]
     registration_id: str = field(default_factory=lambda: uuid4().hex)
 
+    @property
+    def source_key(self) -> str:
+        """
+        返回不随重载变化的来源身份，注册批次仍用于单轮结果核验。
+        """
+        return f"{self.plugin_id}/{self.source_id}"
+
 
 @dataclass(slots=True)
 class _Declarations:

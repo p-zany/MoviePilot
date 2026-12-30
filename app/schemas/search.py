@@ -2,15 +2,20 @@
 搜索 API 输出模型。
 """
 
+from typing import Annotated as _Annotated
 from typing import Literal, Optional, Union
 
 from pydantic import BaseModel, Field
+from pydantic import BeforeValidator as _BeforeValidator
 from pydantic import ConfigDict as _ConfigDict
 
+from app.domain.resources import validate_source_keys as _validate_source_keys
 from app.schemas.common import JsonData
 from app.schemas.context import Context as _Context
 from app.schemas.context import SubtitleInfo
 from app.schemas.context import TorrentInfo as TorrentInfo
+
+_SourceKeys = _Annotated[list[str], _BeforeValidator(_validate_source_keys)]
 
 
 class SearchGroupRequest(BaseModel):
@@ -45,6 +50,7 @@ class ResourceGroupSubscription(SearchGroupRequest):
     针对本人整季搜索中可见分组的订阅请求。长期范围由宿主从快照恢复。
     """
 
+    resource_sources: Optional[_SourceKeys] = Field(default=None, description="绑定或解绑后完整的订阅来源顺序")
     action: Literal["inspect", "bind", "unbind"] = Field(description="检查、绑定或解除指定分组")
 
 
@@ -53,6 +59,15 @@ class ResourceSubscriptionStatus(BaseModel):
     自己的剧季订阅及其已核对分组。不存在的字段省略，不返回其他账号和内部标识。
     """
 
+    resource_sources: Optional[list[str]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="当前订阅来源顺序",
+    )
+    source_key: Optional[str] = Field(
+        default=None, exclude_if=lambda value: value is None, description="已绑定的来源键",
+    )
+    target_source_key: Optional[str] = Field(
+        default=None, exclude_if=lambda value: value is None, description="当前卡片的来源键",
+    )
     subscription_id: Optional[int] = Field(
         default=None, exclude_if=lambda value: value is None, description="活动订阅标识",
     )

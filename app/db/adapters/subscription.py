@@ -99,6 +99,8 @@ def _project_subscription(record: Subscribe) -> SubscriptionSnapshot:
         type=record.type,
         keyword=record.keyword,
         search_interval=record.search_interval,
+        resource_sources=record.resource_sources,
+        resource_binding=record.resource_binding,
         media_source=_media_source(record.media_source),
         media_id=record.media_id,
         music_type=record.music_type,
@@ -163,6 +165,7 @@ def _project_history(record: SubscribeHistory) -> SubscriptionHistorySnapshot:
         type=record.type,
         keyword=record.keyword,
         search_interval=record.search_interval,
+        resource_sources=record.resource_sources,
         media_source=_media_source(record.media_source),
         media_id=record.media_id,
         music_type=record.music_type,
@@ -1044,6 +1047,22 @@ class SessionSubscriptionRepository:
         if record is not None:
             # 丢弃会话缓存的旧属性，确保读到其他事务已提交的最新值
             session.refresh(record)
+        return _project_subscription(record) if record is not None else None
+
+    async def async_get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        强制刷新异步会话中的订阅，避免沿用来源编辑前缓存的旧授权。
+
+        :param subscribe_id: 活动订阅主键
+        :return: 事务内锁定的最新订阅，已删除时返回空值
+        """
+        if not isinstance(self._session, AsyncSession):
+            raise RuntimeError("锁定读取订阅需要异步会话")
+        statement = (
+            select(Subscribe).where(Subscribe.id == subscribe_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        record = (await self._session.execute(statement)).scalar_one_or_none()
         return _project_subscription(record) if record is not None else None
 
     def stage_update(

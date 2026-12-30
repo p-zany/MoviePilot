@@ -1,5 +1,5 @@
 """
-在订阅原生分页搜索后，从允许自动交付的扩展来源补齐缺失目标。
+按订阅保存的来源顺序补齐缺失目标，并核对本人指定的长期分组。
 """
 
 import asyncio
@@ -13,16 +13,20 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 from app.application.configuration import get_configured_system_config
 from app.application.download.pending import pending_targets_for_scan
 from app.application.history import scoped_download_owner
+from app.application.subscription.activity import current_activity_run
 from app.application.subscription.contract import SUBSCRIPTION_CREATED, SubscriptionSnapshot
+from app.application.subscription.execution import SubscriptionExecutionContext
 from app.chain.download import DownloadChain
 from app.chain.download.acquisition import acquire_subscription_resource
 from app.chain.search.execution import MediaSearchPlan
 from app.chain.search.facade import SearchChain
-from app.chain.search.resources import search_subscription_resources
+from app.chain.search.resources import search_subscription_resources, validate_subscription_sources
 from app.chain.search.scan import SearchScan, search_targets
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.chain.subscribe.metadata import SubscriptionSearchTarget
-from app.domain.resources import Resource, SearchRequest, SubscriptionGroup
+from app.chain.subscribe.policy import supports_online_target
+from app.domain.context import MediaInfo
+from app.domain.resources import BUILTIN_BT_SOURCE_ID, Resource, SearchRequest, SubscriptionGroup, validate_source_keys
 from app.runtime.execution import await_task_to_terminal
 from app.runtime.extensions.plugin.resources import ResourceRegistry
 from app.runtime.features import media_enabled
@@ -42,22 +46,11 @@ _group_guard = threading.Lock()
 _changing: set[tuple[str, str, int]] = set()
 
 
-def _supported(owner: _SubscribeOwnerBase, item: SubscriptionSnapshot) -> bool:
+def _supported(item: SubscriptionSnapshot) -> bool:
     """
-    当前扩展契约只表达来源、媒体身份和集号。有无法传递的筛选或指定目标时保留原站点策略。
+    只有启用中的普通订阅允许扩展来源自动交付。
     """
-    if item.state not in {"N", "R"} or item.media_source != MediaSource.TMDB or not media_enabled(item.type):
-        return False
-    if any((
-        item.best_version, item.filter, item.filter_groups, item.sites, item.custom_words,
-        item.episode_group, item.keyword, item.search_imdbid, item.downloader, item.save_path,
-        item.media_category_id, item.media_category,
-    )):
-        return False
-    return not (
-        owner.get_sub_sites(item) or any(owner.get_params(item).values())
-        or get_configured_system_config().get(SystemConfigKey.SubscribeFilterRuleGroups)
-    )
+    return item.state in {"N", "R"} and media_enabled(item.type) and supports_online_target(item)
 
 
 def _admin(owner: _SubscribeOwnerBase, item: SubscriptionSnapshot) -> bool:
@@ -85,17 +78,6 @@ async def _group_work[T](operation: Callable[[], T]) -> T:
         raise
 
 
-def _bindings(raw: object) -> dict[str, Any]:
-    """
-    未配置时使用普通订阅。无法识别的已有状态不能按未配置处理。
-    """
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("分组状态不可用")
-    return dict(raw)
-
-
 def _group_stamp(item: SubscriptionSnapshot) -> dict[str, Any]:
     """
     除活动编号外，核对账号及剧季，避免主键重用、转移或改季继承授权。
@@ -106,23 +88,59 @@ def _group_stamp(item: SubscriptionSnapshot) -> dict[str, Any]:
     }
 
 
-def _bound_group(item: SubscriptionSnapshot) -> Optional[SubscriptionGroup]:
+def _saved_group(item: SubscriptionSnapshot) -> Optional[SubscriptionGroup]:
     """
-    未指定分组时保留来源自己的自动规则。变更期间暂停补缺，失效绑定禁止回退。
+    顺序和范围同属一条订阅。只有尚未写入范围字段的旧订阅才读取历史绑定。
+    """
+    record = item.resource_binding
+    if record is None:
+        if not item.activity_key:
+            return None
+        entries = get_configured_system_config().get(_GROUP_KEY)
+        if entries is None:
+            return None
+        if not isinstance(entries, dict):
+            raise ValueError("分组状态不可用")
+        if item.activity_key not in entries:
+            return None
+        record = entries[item.activity_key]
+    elif record == {}:
+        # 用户已经解除，不能再次继承只读的旧配置。
+        return None
+    elif not isinstance(record, dict) or not item.activity_key or record.get("activity_key") != item.activity_key:
+        raise ValueError("原分组和当前订阅不一致")
+    if not isinstance(record, dict) or record.get("target") != _group_stamp(item):
+        raise ValueError("原分组和当前订阅不一致")
+    return SubscriptionGroup.model_validate(record.get("group"))
+
+
+def bound_group(item: SubscriptionSnapshot) -> Optional[SubscriptionGroup]:
+    """
+    读取同账号、同一活动剧季的有效范围。切换期间或绑定损坏时禁止放宽为普通搜索。
+
+    :param item: 本轮订阅快照
+    :return: 本人已经确认的分组，未绑定时返回 None
+    :raises ValueError: 已保存的范围与当前剧季不符，或正在修改范围
     """
     if item.owner_identity and item.media_id and item.season is not None:
         with _group_guard:
             if (item.owner_identity, item.media_id, item.season) in _changing:
                 raise ValueError("正在调整订阅分组")
-    if not item.activity_key:
-        return None
-    entries = _bindings(get_configured_system_config().get(_GROUP_KEY))
-    if item.activity_key not in entries:
-        return None
-    record = entries[item.activity_key]
-    if not isinstance(record, dict) or record.get("target") != _group_stamp(item):
-        raise ValueError("原分组和当前订阅不一致")
-    return SubscriptionGroup.model_validate(record.get("group"))
+    return _saved_group(item)
+
+
+def source_order(item: SubscriptionSnapshot, group: Optional[SubscriptionGroup]) -> list[str]:
+    """
+    解析本次授权顺序。旧订阅只保留内置站点和此前已明确绑定的范围。
+
+    :param item: 当前订阅快照
+    :param group: 已核实的既有绑定
+    :return: 按优先级排列的稳定来源键
+    :raises ValueError: 已保存的顺序无效
+    """
+    if item.resource_sources is not None:
+        return validate_source_keys(item.resource_sources)
+    return validate_source_keys([BUILTIN_BT_SOURCE_ID, group.source_key]) if group else [BUILTIN_BT_SOURCE_ID]
 
 
 def _same_group(left: SubscriptionGroup, right: SubscriptionGroup) -> bool:
@@ -170,7 +188,7 @@ class _GroupChange:
 
     def _target(self) -> SubscriptionSnapshot:
         """
-        新增前按普通剧季订阅核对系统级站点、筛选规则和账号。
+        新增前按普通剧季订阅核对媒体身份和账号。
         """
         return SubscriptionSnapshot(
             id=0, name=self.request.query, owner_identity=self.identity, username=self.username,
@@ -203,13 +221,16 @@ class _GroupChange:
             return matches[0], False
         if self.anchor.action != "bind":
             return None, False
-        if not _supported(self.owner, self._target()):
+        if not _supported(self._target()) or self.owner._SubscribeChain__get_default_subscribe_config(
+            MediaType.TV, "best_version",
+        ):
             raise ValueError("现有订阅规则不支持指定分组")
+        self._selection(self._target())
         sid, message = await create(
             title=self.request.query, year=str(self.request.year or ""), mtype=MediaType.TV,
             season=self.anchor.season, media_source=MediaSource.TMDB, media_id=self.anchor.media_id,
             username=self.username, owner_identity=self.identity, exist_ok=True,
-            owner_scope=True, state="S", _authorize=self._recheck,
+            owner_scope=True, state="S", resource_sources=[BUILTIN_BT_SOURCE_ID], _authorize=self._recheck,
         )
         item: Optional[SubscriptionSnapshot] = await repository.async_get(sid) if sid else None
         if not item or not self._owns(item):
@@ -217,71 +238,70 @@ class _GroupChange:
         # 原生创建发生并发查重时返回既有编号；不得因此启用此前已暂停的订阅。
         return item, message == SUBSCRIPTION_CREATED and item.state == "S"
 
-    def _activate(self, item: SubscriptionSnapshot) -> None:
+    def _selection(self, item: SubscriptionSnapshot) -> list[str]:
         """
-        仅启用本次刚创建且成功绑定的记录。事务锁下复核活动身份，不能误启用已替换的订阅。
+        用户确认的顺序只对本次范围生效。旧客户端解除时去掉绑定来源，不擅自加入新来源。
         """
-        def activate(current: SubscriptionSnapshot) -> dict[str, JsonData]:
-            """
-            暂停到新增的状态转换只适用于原活动的同一账号和剧季。
-            """
-            if current.activity_key != item.activity_key or current.state != "S" or not self._owns(current):
-                return {}
-            return {"state": "N"}
-
-        updated = self.owner._SubscribeChain__apply_subscribe_update(
-            item, {"state": "N"}, scene="status", rebase=activate,
+        previous = _saved_group(item)
+        order = source_order(item, previous)
+        binding = self.anchor.action == "bind"
+        if not binding and (not previous or not _same_group(self.group, previous)):
+            raise ValueError("原订阅分组不匹配")
+        requested = self.anchor.resource_sources
+        if requested is None:
+            requested = [BUILTIN_BT_SOURCE_ID, self.group.source_key] if binding else [
+                key for key in order if key != self.group.source_key
+            ]
+        selected = validate_source_keys(requested)
+        if BUILTIN_BT_SOURCE_ID not in selected and not supports_online_target(item):
+            raise ValueError("当前目标无法使用在线来源，请选择 PT 站点或调整订阅规则")
+        if binding and self.group.source_key not in selected:
+            raise ValueError("必须选择当前指定的来源")
+        # 只有已通过本次快照核验的来源才能使用限定分组能力。解绑后要重新核验普通搜索能力。
+        validate_subscription_sources(
+            SearchChain().pluginmanager.resource_registry, MediaType.TV.value, selected,
+            bound_key=self.group.source_key if binding else None,
+            existing=[key for key in order if not previous or key != previous.source_key],
         )
-        if updated.state != "N":
-            raise ValueError("未能启用已绑定的剧季订阅")
+        return selected
 
-    async def _save(self, item: SubscriptionSnapshot, staged: bool) -> Optional[SubscriptionGroup]:
+    def _save(self, item: SubscriptionSnapshot, staged: bool) -> SubscriptionSnapshot:
         """
-        事务内只改本活动的绑定，清除已离开活动表且未被并发更新的旧记录。
+        在同一订阅行事务内同时提交顺序、范围和新建状态。并发改源或改季时拒绝覆盖。
         """
-        key = item.activity_key
-        if not key:
+        if not item.activity_key or not self._owns(item):
             raise ValueError("活动订阅身份不完整")
-        config = get_configured_system_config()
-        before = _bindings(config.get(_GROUP_KEY))
-        repository = self.owner.subscription_repository
-        active = {row.activity_key for row in await repository.async_list()} if before else set()
-        await self._recheck()
-        current = await repository.async_get(item.id)
-        if not current or current.activity_key != key or not self._owns(current):
-            raise ValueError("活动订阅已变化")
         bind = self.anchor.action == "bind"
-        if staged and current.state != "S":
-            raise ValueError("本次新增的订阅状态已变化")
-        if bind and not _supported(self.owner, replace(current, state="N") if staged else current):
+        if bind and not _supported(replace(item, state="N") if staged else item):
             raise ValueError("现有订阅规则不支持指定分组")
-        stamp = _group_stamp(current)
-
-        def commit(raw: Any) -> tuple[None, dict[str, Any]]:
-            """
-            只接受相同版本。解除时还须与本次确认的分组完全对应。
-            """
-            entries = _bindings(raw)
-            if entries.get(key) != before.get(key):
-                raise ValueError("订阅分组已变化")
-            if bind:
-                entries[key] = {"target": stamp, "group": self.group.model_dump(mode="json")}
-            else:
-                old = entries.get(key)
-                if not isinstance(old, dict) or old.get("target") != stamp or not _same_group(
-                    self.group, SubscriptionGroup.model_validate(old.get("group")),
-                ):
-                    raise ValueError("原订阅分组不匹配")
-                del entries[key]
-            for stale in before.keys() - active - {key}:
-                if entries.get(stale) == before[stale]:
-                    entries.pop(stale, None)
-            return None, entries
-
-        await config.async_update_atomically(_GROUP_KEY, commit)
+        sources = self._selection(item)
+        record: dict[str, JsonData] = {
+            "activity_key": item.activity_key, "target": _group_stamp(item), "group": self.group.model_dump(mode="json"),
+        } if bind else {}
+        fields: dict[str, JsonData] = {
+            "resource_sources": list[JsonData](sources), "resource_binding": record,
+        }
         if staged:
-            await _group_work(partial(self._activate, current))
-        return self.group if bind else None
+            fields["state"] = "N"
+
+        def checked(current: SubscriptionSnapshot) -> dict[str, JsonData]:
+            """
+            锁内核对变更前的授权与状态，避免恢复已暂停的订阅或覆盖其他管理员的新选择。
+            """
+            if (
+                current.activity_key != item.activity_key or not self._owns(current)
+                or current.state != item.state or supports_online_target(current) != supports_online_target(item)
+                or self.owner._SubscribeChain__candidate_contract_changed(item, current)
+            ):
+                raise ValueError("活动订阅已变化，请刷新后重试")
+            return fields
+
+        updated: SubscriptionSnapshot = self.owner._SubscribeChain__apply_subscribe_update(
+            item, fields, scene="resource", rebase=checked,
+        )
+        if updated.resource_sources != sources or updated.resource_binding != record or (staged and updated.state != "N"):
+            raise ValueError("未能保存剧季订阅来源")
+        return updated
 
     async def apply(
         self, create: Callable[..., Awaitable[tuple[Optional[int], str]]],
@@ -303,17 +323,27 @@ class _GroupChange:
             if not item:
                 if writing:
                     raise ValueError("订阅不存在")
-                return ResourceSubscriptionStatus()
-            group = await self._save(item, staged) if writing else _bound_group(item)
+                defaults = self.owner._SubscribeChain__get_default_subscribe_config(MediaType.TV, "resource_sources")
+                return ResourceSubscriptionStatus(
+                    target_source_key=self.group.source_key,
+                    resource_sources=validate_source_keys(defaults) if defaults is not None else [BUILTIN_BT_SOURCE_ID],
+                )
+            if writing:
+                await self._recheck()
+                item = await _group_work(partial(self._save, item, staged))
+            group = _saved_group(item)
+            status = ResourceSubscriptionStatus(
+                subscription_id=item.id, target_source_key=self.group.source_key, resource_sources=source_order(item, group),
+            )
             if not group:
-                return ResourceSubscriptionStatus(subscription_id=item.id)
+                return status
             # 不同来源可独立使用相同的范围编号。跨来源切换只返回当前绑定标题用于确认。
             same_source = (group.plugin_id, group.source_id, group.type_id) == (
                 self.group.plugin_id, self.group.source_id, self.group.type_id,
             )
-            return ResourceSubscriptionStatus(
-                subscription_id=item.id, scope_id=group.scope_id if same_source else None, title=group.title,
-            )
+            return status.model_copy(update={
+                "scope_id": group.scope_id if same_source else None, "title": group.title, "source_key": group.source_key,
+            })
         finally:
             if writing:
                 with _group_guard:
@@ -326,7 +356,7 @@ async def manage_resource_group(
     user_id: int, username: str, identity: str,
 ) -> "ResourceSubscriptionStatus":
     """
-    核对来源后检查、绑定或解除本人的剧季订阅分组。解除保留普通订阅和既有来源规则。
+    核对来源后检查、绑定或解除本人的剧季订阅分组。解除后按用户确认的来源顺序继续普通订阅。
 
     :param owner: 当前宿主的订阅链
     :param create: 同一订阅链的原生创建命令
@@ -382,14 +412,36 @@ def _unique(items: list[Resource], subscribe: SubscriptionSnapshot, missing: set
     return [versions[0] for _, versions in sorted(choices.items()) if len(versions) == 1]
 
 
+def _same_authorization(
+    owner: _SubscribeOwnerBase, initial: SubscriptionSnapshot, current: SubscriptionSnapshot,
+    group: Optional[SubscriptionGroup],
+) -> bool:
+    """
+    前序来源执行期间若有换人、改范围、改站点或暂停，后续来源不得按旧选择检索或提交。
+    """
+    try:
+        if group != bound_group(current):
+            return False
+    except ValueError:
+        return False
+    return (
+        current.state == initial.state and initial.owner_identity == current.owner_identity
+        and initial.activity_key == current.activity_key
+        and initial.start_episode == current.start_episode and initial.total_episode == current.total_episode
+        and not owner._SubscribeChain__candidate_contract_changed(initial, current)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ResourceSearch:
     """
-    一轮站点搜索结束后的剩余目标，只保存本轮快照，不跨调度缓存。
+    只查询本轮指定的一个来源，和其他来源共享尚可尝试的目标。
 
     :param owner: 当前订阅链与持久化端口
     :param target: 本轮识别时的订阅身份和原始缺集
-    :param scan: 已完成的站点扫描，含已提交、暂缓和取消状态
+    :param execution: 当前执行的取消和进度上下文
+    :param source_key: 当前获准检索的唯一来源键
+    :param remaining: 本轮尚可尝试的目标，交付后及时移除
     :param download: 读取下载器待确认记录的下载链
     :param registry: 本轮宿主插件能力表
     :param group: 本轮开始时已核验的来源限定，未指定时延续来源原规则
@@ -397,31 +449,31 @@ class _ResourceSearch:
 
     owner: _SubscribeOwnerBase
     target: SubscriptionSearchTarget
-    scan: SearchScan
+    execution: Optional[SubscriptionExecutionContext]
+    source_key: str
+    remaining: set[str]
     download: DownloadChain
     registry: ResourceRegistry
     group: Optional[SubscriptionGroup]
 
-    def _same(self, current: SubscriptionSnapshot) -> bool:
+    @property
+    def scope(self) -> Optional[SubscriptionGroup]:
         """
-        搜索期间订阅换人、改范围、改站点或暂停时，即使保留原主键也不沿用旧结果。
+        已确认的范围只约束它所属的来源，不向其他来源泄露分组身份。
         """
-        initial = self.target.subscribe
-        return (
-            current.state in {"N", "R"} and initial.owner_identity == current.owner_identity
-            and initial.activity_key == current.activity_key and self.group == _bound_group(current)
-            and initial.start_episode == current.start_episode and initial.total_episode == current.total_episode
-            and not self.owner._SubscribeChain__candidate_contract_changed(initial, current)
-        )
+        return self.group if self.group and self.group.source_key == self.source_key else None
 
     def _current(self) -> Optional[SubscriptionSnapshot]:
         """
         每次产生副作用前都读取最新账号权限、订阅配置与取消状态。
         """
-        if runtime_stop_state.is_system_stopped or (self.scan.execution and self.scan.execution.should_stop()):
+        if runtime_stop_state.is_system_stopped or (self.execution and self.execution.should_stop()):
             return None
         current: Optional[SubscriptionSnapshot] = self.owner.subscription_repository.get(self.target.subscribe.id)
-        if current and self._same(current) and _supported(self.owner, current) and _admin(self.owner, current):
+        if (
+            current and _supported(current) and _admin(self.owner, current)
+            and _same_authorization(self.owner, self.target.subscribe, current, self.group)
+        ):
             return current
         return None
 
@@ -432,7 +484,9 @@ class _ResourceSearch:
         current = self._current()
         if not current:
             return set()
-        media = self.scan.media
+        media = self.target.media
+        if not isinstance(media, MediaInfo):
+            return set()
         key = self.download._build_pending_target_key(media)
         if not key:
             return set()
@@ -440,7 +494,7 @@ class _ResourceSearch:
             self.download.list_pending_downloads(target_keys=[key]), key, media.type,
             self.target.missing.get(str(self.target.media_key)),
         )
-        targets = self.scan.collection.remaining - self.scan.collection.deferred - pending
+        targets = self.remaining - pending
         if refresh:
             exists, missing = self.owner.resolve_subscribe_missing(
                 subscribe=current, meta=self.target.meta, mediainfo=media, mediakey=self.target.media_key,
@@ -472,7 +526,7 @@ class _ResourceSearch:
             """
             在原有事务内合并最新进度，避免重试或并发的入库事件覆盖已交付集号。
             """
-            if not self._same(item) or episode in (item.note or []):
+            if episode in (item.note or []) or not _same_authorization(self.owner, self.target.subscribe, item, self.group):
                 return {}
             return {"note": list[JsonData](sorted(set(item.note or []) | {episode})), "last_update": stamp}
 
@@ -485,14 +539,24 @@ class _ResourceSearch:
         episode = candidate.episodes[0] if candidate.episodes else 1
         if episode not in self._missing():
             return
-        if self.scan.execution:
-            self.scan.execution.report_phase("preparing")
-            self.scan.execution.mark_download_started()
-        with scoped_download_owner(self.target.subscribe.owner_identity):
-            receipt = _dispatch(partial(
-                acquire_subscription_resource, candidate, registry=self.registry, group=self.group,
-                is_current=lambda: episode in self._missing(),
-            ))
+        if self.execution:
+            self.execution.report_phase("preparing")
+            self.execution.mark_download_started()
+        activity = current_activity_run()
+        if activity:
+            activity.resource(candidate, "qualified")
+        receipt = None
+        try:
+            with scoped_download_owner(self.target.subscribe.owner_identity):
+                receipt = _dispatch(partial(
+                    acquire_subscription_resource, candidate, registry=self.registry, group=self.scope,
+                    is_current=lambda: episode in self._missing(),
+                ))
+        finally:
+            # 交付可能已经暂存文件。即使没有收到终态回执也不能在同一轮用另一来源重复覆盖。
+            self.remaining.discard("movie" if candidate.season is None else f"{candidate.season}:{episode}")
+            if activity:
+                activity.resource(candidate, "submitted" if receipt else "failed", None if receipt else "未确认交付")
         if receipt:
             self._record(episode)
             logger.scoped_info(f"订阅 {self.target.subscribe.id} 的在线资源已交付")
@@ -504,9 +568,10 @@ class _ResourceSearch:
         只对原生搜索未满足的目标检索一次。候选返回后重查媒体库，消除检索期间已入库的目标。
         """
         subscribe = self.target.subscribe
-        media = self.scan.media
+        media = self.target.media
         if (
-            media.type not in (MediaType.TV, MediaType.MOVIE) or media.type.value != subscribe.type
+            not isinstance(media, MediaInfo) or media.type not in (MediaType.TV, MediaType.MOVIE)
+            or media.type.value != subscribe.type
             or resolve_media_identity(media=media) != resolve_media_identity(media=subscribe)
             or (media.type == MediaType.MOVIE) != (subscribe.season is None)
         ):
@@ -515,27 +580,65 @@ class _ResourceSearch:
         if not missing:
             return
         candidates = _dispatch(partial(
-            search_subscription_resources, media, season=subscribe.season, group=self.group,
+            search_subscription_resources, media, season=subscribe.season, group=self.scope, source_key=self.source_key,
             episodes=tuple(sorted(missing)) if subscribe.season is not None else (), registry=self.registry,
         ))
         if not candidates:
             return
+        activity = current_activity_run()
+        if activity:
+            activity.discover(len(candidates))
         for candidate in _unique(candidates, subscribe, missing & self._missing(refresh=True)):
             self._acquire(candidate)
 
 
-def supplement_resources(
-    owner: _SubscribeOwnerBase, target: SubscriptionSearchTarget, scan: SearchScan, download: DownloadChain,
-) -> None:
+def run_subscription_sources(
+    owner: _SubscribeOwnerBase, target: SubscriptionSearchTarget, search: SearchChain, download: DownloadChain,
+    execution: Optional[SubscriptionExecutionContext], run_sites: Callable[[set[str], bool], SearchScan],
+) -> Optional[SearchScan]:
     """
-    主动搜索结束后用扩展来源补缺。未注册来源、分页待恢复及未绑定账号时不进入扩展流程。
+    按当前订阅的来源顺序搜索。站点分页未结束时保留原检查点，低优先级来源不能提前交付。
+
+    :param owner: 当前订阅链
+    :param target: 本轮识别后的影视目标
+    :param search: 搜索链，提供同一宿主的来源注册表
+    :param download: 下载链，复核跨来源的待确认目标
+    :param execution: 当前任务的取消和进度上下文
+    :param run_sites: 原生站点分页，接收本轮不应重复尝试的目标及是否还有后续来源
+    :return: 本轮实际运行的站点扫描，纯扩展来源不创建站点扫描
     """
-    if not getattr(target.subscribe, "owner_identity", None) or target.subscribe.state not in {"N", "R"}:
-        return
-    registry = getattr(getattr(scan.owner, "pluginmanager", None), "resource_registry", None)
-    if not registry or not registry.has_sources() or not scan.ended:
-        return
+    item = target.subscribe
+    if not isinstance(target.media, MediaInfo):
+        raise ValueError("订阅来源仅适用于影视订阅")
     try:
-        _ResourceSearch(owner, target, scan, download, registry, _bound_group(target.subscribe)).run()
-    except Exception as error:  # noqa: BLE001
-        logger.warning(f"订阅 {target.subscribe.id} 在线资源补缺未完成（{type(error).__name__}）")
+        group = bound_group(item)
+        order = source_order(item, group)
+    except ValueError:
+        logger.warning(f"订阅 {item.id} 的来源配置已变化，本轮不再提交")
+        return None
+    initial = search_targets(MediaSearchPlan(mediainfo=target.media, no_exists=target.missing))
+    remaining = initial.copy()
+    scan = None
+    for index, key in enumerate(order):
+        if not remaining or runtime_stop_state.is_system_stopped or (execution and execution.should_stop()):
+            break
+        if key == BUILTIN_BT_SOURCE_ID:
+            if index:
+                current = owner.subscription_repository.get(item.id)
+                if not current or not _same_authorization(owner, item, current, group):
+                    break
+            last = index == len(order) - 1
+            scan = run_sites(initial - remaining, not last)
+            if last or not scan.ended:
+                break
+            remaining.intersection_update(scan.collection.remaining - scan.collection.deferred)
+            continue
+        if not item.owner_identity or not _supported(item):
+            continue
+        try:
+            registry = search.pluginmanager.resource_registry
+            if registry.has_sources():
+                _ResourceSearch(owner, target, execution, key, remaining, download, registry, group).run()
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"订阅 {item.id} 在线资源补缺未完成（{type(error).__name__}）")
+    return scan

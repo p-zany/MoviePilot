@@ -3,15 +3,20 @@
 """
 
 import json
+from typing import Annotated as _Annotated
 from typing import Any, ClassVar, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BeforeValidator as _BeforeValidator
 from pydantic import PrivateAttr as _PrivateAttr
 
+from app.domain.resources import validate_source_keys as _validate_source_keys
 from app.schemas.common import JsonData
 from app.schemas.media import OptionalMediaIdentityMixin
 from app.schemas.types import MUSIC_ENTITY_ALBUM as _MUSIC_ENTITY_ALBUM
 from app.schemas.types import MediaSource, MediaType
+
+_SourceKeys = _Annotated[list[str], _BeforeValidator(_validate_source_keys)]
 
 
 class SubscriptionActivityEvent(BaseModel):
@@ -182,6 +187,26 @@ class SubscriptionSearchSubmission(BaseModel):
     single: bool = Field(default=False, description="本次是否为单条订阅搜索")
 
 
+class SubscriptionSourceOption(BaseModel):
+    """
+    当前账号可用的订阅来源及其自动检索和指定分组能力。
+    """
+
+    id: str = Field(description="稳定来源键")
+    name: str = Field(description="来源展示名称")
+    can_search: bool = Field(description="可参与普通订阅的自动检索")
+    can_bind: bool = Field(description="可通过搜索结果指定分组")
+
+
+class SubscriptionResourceScope(BaseModel):
+    """
+    当前订阅只读的来源限制。标识和授权依据由宿主保存。
+    """
+
+    source_key: str = Field(description="已绑定的来源键")
+    title: str = Field(description="已绑定的分组名称")
+
+
 class Subscribe(OptionalMediaIdentityMixin, BaseModel):
     """
     订阅输入与响应模型，媒体身份必须为空对或完整有效对。
@@ -206,6 +231,7 @@ class Subscribe(OptionalMediaIdentityMixin, BaseModel):
         "execution_status", "last_search",
         "ownership_pending",
         "ownership_revision",
+        "resource_scope",
     })
 
     _owner_identity: str | None = _PrivateAttr(default=None)
@@ -214,6 +240,13 @@ class Subscribe(OptionalMediaIdentityMixin, BaseModel):
     year: Optional[str] = Field(default=None, description="媒体发行年份")
     type: Optional[str] = Field(default=None, description="订阅类型 电影/电视剧")
     search_interval: Optional[int] = Field(default=None, ge=1, le=8760, description="定时搜索间隔（小时）；空值跟随系统设置")
+    resource_sources: Optional[_SourceKeys] = Field(
+        default=None, description="影视订阅按优先级排列的来源键", json_schema_extra={"x-moviepilot-web-only": True},
+    )
+    resource_scope: Optional[SubscriptionResourceScope] = Field(
+        default=None, description="指定来源的范围，仅供读取",
+        json_schema_extra={"x-moviepilot-web-only": True, "readOnly": True},
+    )
     last_search: Optional[str] = Field(default=None, description="最近一次主动搜索开始时间，仅供读取")
     keyword: Optional[str] = Field(default=None, description="搜索关键字")
     media_source: Optional[MediaSource] = Field(default=None, description="媒体数据源")
@@ -309,7 +342,7 @@ class Subscribe(OptionalMediaIdentityMixin, BaseModel):
         if isinstance(data, dict):
             data = dict(data)
             for key, value in list(data.items()):
-                if isinstance(value, str) and value == "":
+                if key != "resource_sources" and isinstance(value, str) and value == "":
                     if key in {"media_source", "media_id", "search_interval"} or key in cls.CLEARABLE_OPTIONAL_FIELDS:
                         data[key] = None
                     else:
@@ -339,6 +372,8 @@ class Subscribe(OptionalMediaIdentityMixin, BaseModel):
             exclude=set(self.PUBLIC_WRITE_EXCLUDED_FIELDS),
             exclude_unset=exclude_unset,
         )
+        if payload.get("resource_sources") is None:
+            payload.pop("resource_sources", None)
         if payload.get("media_category") and not str(payload.get("media_category_id") or "").strip():
             payload.pop("media_category_id", None)
         return payload

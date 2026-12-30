@@ -13,7 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, 
 from app.schemas.common import JsonData
 
 # 标识插件声明所依赖的资源契约版本，与宿主及插件发行版本独立。
-RESOURCE_EXTENSION_API_VERSION: Final[int] = 2
+RESOURCE_EXTENSION_API_VERSION: Final[int] = 3
 # 宿主已保留的种子类型及检索来源，插件声明不得覆盖。
 BUILTIN_BT_TYPE_ID: Final = "bt.torrent"
 BUILTIN_BT_SOURCE_ID: Final = "builtin.bt"
@@ -30,6 +30,28 @@ def is_resource_identifier(value: object) -> bool:
     :return: 是否为长度不超过 128 的小写标识，可用点号分隔命名空间
     """
     return isinstance(value, str) and len(value) <= 128 and re.fullmatch(_IDENTIFIER_PATTERN, value) is not None
+
+
+def validate_source_keys(value: object) -> list[str]:
+    """
+    保持用户指定的顺序，拒绝空清单、重复项及非来源标识。注册状态由宿主在写入与调用时核实。
+
+    :param value: 内置站点键或插件实例与来源标识组成的有序列表
+    :return: 通过格式检查的独立副本
+    :raises ValueError: 来源数量、内容或标识格式无效
+    """
+    if not isinstance(value, list) or not 1 <= len(value) <= 32:
+        raise ValueError("请选择 1 至 32 个订阅来源")
+    keys: list[str] = []
+    for key in value:
+        if not isinstance(key, str) or key in keys:
+            raise ValueError("订阅来源标识无效或重复")
+        if key != BUILTIN_BT_SOURCE_ID:
+            plugin, _, source = key.partition("/")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,127}", plugin) or not is_resource_identifier(source):
+                raise ValueError("订阅来源标识无效")
+        keys.append(key)
+    return keys
 
 
 def _check_text(value: str) -> str:
@@ -166,6 +188,13 @@ class SubscriptionGroup(_Contract):
     type_id: _Identifier = Field(description="来源下的单集资源类型")
     scope_id: _Text = Field(max_length=128, description="由来源定义且跨注册保持稳定的订阅范围")
     title: _Text = Field(max_length=256, description="来自检索快照的分组名称")
+
+    @property
+    def source_key(self) -> str:
+        """
+        返回包含插件实例身份的来源键，避免同名来源继承另一插件的授权。
+        """
+        return f"{self.plugin_id}/{self.source_id}"
 
 
 class ResourceGroup(_Contract):
@@ -322,6 +351,9 @@ class ResourceType(_Contract):
     type_id: _Identifier = Field(..., description="全局唯一的资源类型标识")
     name: _Text = Field(..., description="展示给用户的类型名称")
     attributes: type[ResourceSchema] = Field(default=ResourceSchema, description="专有属性的校验模型类")
+    subscription_media_types: tuple[Literal["电影", "电视剧"], ...] = Field(
+        default=(), max_length=2, description="此类资源可自动交付的影视类型，留空仅供手动选择",
+    )
 
     def validate_resource(self, resource: Resource) -> Resource:
         """

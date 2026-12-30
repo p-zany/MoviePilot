@@ -446,6 +446,9 @@ def _translate(
     :param kwargs: 调用方传入的订阅设置，媒体相关的同名字段会被识别结果覆盖
     :return: (查重身份, 写入字段, 限定用户)；媒体身份不完整时返回 None
     """
+    # 只有宿主从当前搜索快照核验后，才能在既有订阅上绑定范围。
+    kwargs.pop("resource_binding", None)
+    kwargs.pop("resource_scope", None)
     owner_scope = bool(kwargs.pop("owner_scope", False))
     username = kwargs.get("username") if owner_scope else None
     raw_media_source = kwargs.get("media_source")

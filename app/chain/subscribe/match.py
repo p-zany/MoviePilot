@@ -28,6 +28,7 @@ from app.chain.media import MediaChain
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.chain.subscribe.identity import subscribe_recognize_kwargs
 from app.chain.subscribe.metadata import apply_subscription_classification
+from app.chain.subscribe.policy import accepts_site_refresh
 from app.domain.context import (
     Context,
     MediaInfo,
@@ -520,7 +521,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         为没有候选站点的检查保留活动记录和完成进度。
         """
         for subscribe in self.subscription_repository.list():
-            if not media_enabled(subscribe.type):
+            if not media_enabled(subscribe.type) or not accepts_site_refresh(subscribe):
                 continue
             if subscribe.state not in {"R", "P"} or (mtype and subscribe.type != mtype):
                 continue
@@ -589,7 +590,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                 return
 
             subscribes = [item for item in self.subscription_repository.list(self.get_states_for_search("R"))
-                          if media_enabled(item.type)]
+                          if media_enabled(item.type) and accepts_site_refresh(item)]
             if mtype is not None:
                 subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
             processed_torrents: dict[str, list[Context]] | dict[str, list[PackedMatchCandidate]]
@@ -685,7 +686,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                     current_subscribe = self.subscription_repository.get(listed_subscribe.id)
                     if current_subscribe is None:
                         logger.debug(f"订阅 {listed_subscribe.id} 已删除，本次不再检查资源")
-                    elif current_subscribe.state not in {"R", "P"}:
+                    elif current_subscribe.state not in {"R", "P"} or not accepts_site_refresh(current_subscribe):
                         logger.debug(f"订阅 {current_subscribe.name} 当前不需要检查资源，本次跳过")
                     elif execution_context.should_stop():
                         reason = _match_stop_reason(execution_context)

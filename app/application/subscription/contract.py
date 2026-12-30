@@ -27,6 +27,12 @@ class SubscriptionIdentityConflictError(ValueError):
     """
 
 
+class SubscriptionSourceConflictError(ValueError):
+    """
+    已核对的来源或分组发生并发变更，调用方需要重新读取完整订阅再确认。
+    """
+
+
 class SubscriptionCompletionConflictError(RuntimeError):
     """
     完成快照对应的订阅已删除或活动身份已变化，当前完成事务必须回滚。
@@ -72,6 +78,8 @@ _SUBSCRIPTION_FIELDS = frozenset(
         "username",
         "owner_identity",
         "sites",
+        "resource_sources",
+        "resource_binding",
         "downloader",
         "best_version",
         "best_version_full",
@@ -101,6 +109,7 @@ _CLASSIFICATION_HISTORY_FIELDS = frozenset(
 )
 
 _SUBSCRIPTION_HISTORY_FIELDS = (_SUBSCRIPTION_FIELDS - {
+    "resource_binding",
     "lack_episode",
     "note",
     "downloaded_tracks",
@@ -222,6 +231,8 @@ class SubscriptionSnapshot:
     :param date: 订阅创建时的时间文本
     :param username: 订阅所属的本地用户名；None 表示未绑定用户
     :param owner_identity: 已认证或经管理员核对的不可变账号身份
+    :param resource_binding: 内部授权依据，未设置时兼容读取旧分组，空字典表示已解除
+    :param resource_sources: 影视订阅按优先级排列的来源键，旧记录未设置
     :param sites: 允许搜索和匹配的站点标识列表
     :param downloader: 下载所使用的下载器名称
     :param best_version: 是否启用更高质量版本替换
@@ -280,6 +291,8 @@ class SubscriptionSnapshot:
     date: Optional[str] = None
     username: Optional[str] = None
     owner_identity: str | None = None
+    resource_binding: dict[str, JsonData] | None = None
+    resource_sources: builtins.list[str] | None = None
     sites: Optional[builtins.list[int]] = None
     downloader: Optional[str] = None
     best_version: Optional[int] = None
@@ -304,14 +317,20 @@ class SubscriptionSnapshot:
         """
         冻结订阅中的全部 JSON 列。
         """
-        for name in ("note", "downloaded_tracks", "sites", "episode_priority", "filter_groups"):
+        for name in (
+            "note", "downloaded_tracks", "sites", "episode_priority", "filter_groups",
+            "resource_sources", "resource_binding",
+        ):
             object.__setattr__(self, name, _freeze_json(getattr(self, name)))
 
     def to_dict(self) -> dict[str, JsonData]:
         """
         返回事件和响应可安全修改的独立字典。
         """
-        return {field.name: _copy_json(cast(JsonData, getattr(self, field.name))) for field in fields(self)}
+        return {
+            field.name: _copy_json(cast(JsonData, getattr(self, field.name)))
+            for field in fields(self) if field.name != "resource_binding"
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +369,7 @@ class SubscriptionHistorySnapshot:
     :param date: 订阅创建时的时间文本
     :param username: 订阅所属的本地用户名；None 表示未绑定用户
     :param owner_identity: 订阅完成时保存的不可变账号身份
+    :param resource_sources: 影视订阅按优先级排列的来源键，旧记录未设置
     :param sites: 允许搜索和匹配的站点标识列表
     :param best_version: 是否启用更高质量版本替换
     :param best_version_full: 洗版时是否只接受全集整包
@@ -403,6 +423,7 @@ class SubscriptionHistorySnapshot:
     date: Optional[str] = None
     username: Optional[str] = None
     owner_identity: str | None = None
+    resource_sources: builtins.list[str] | None = None
     sites: Optional[builtins.list[int]] = None
     best_version: Optional[int] = None
     best_version_full: Optional[int] = None
@@ -428,7 +449,7 @@ class SubscriptionHistorySnapshot:
         """
         冻结历史中的全部 JSON 列。
         """
-        for name in ("sites", "episode_priority", "filter_groups"):
+        for name in ("sites", "episode_priority", "filter_groups", "resource_sources"):
             object.__setattr__(self, name, _freeze_json(getattr(self, name)))
 
     def to_dict(self) -> dict[str, JsonData]:
@@ -1073,6 +1094,15 @@ class SubscriptionMutationPort(Protocol):
 
         :param subscribe_id: 活动订阅的数据库主键
         :return: 事务内最新快照；订阅不存在时返回 None
+        """
+        ...
+
+    async def async_get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        在所属异步事务内重新读取订阅，防止修改来源时覆盖并发切换的分组。
+
+        :param subscribe_id: 活动订阅主键
+        :return: 当前锁定的订阅快照，订阅失效时返回空值
         """
         ...
 

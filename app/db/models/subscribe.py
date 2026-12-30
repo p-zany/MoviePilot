@@ -61,6 +61,10 @@ class Subscribe(Base):
     type: Mapped[Optional[str]] = mapped_column(String)
     # 自定义定时搜索间隔（小时）；空值跟随系统
     search_interval: Mapped[Optional[int]] = mapped_column(Integer)
+    # 影视订阅按此顺序尝试来源。未指定的旧记录不继承后来的默认设置。
+    resource_sources: Mapped[Optional[list[str]]] = mapped_column(JSON)
+    # 与顺序在同一事务内修改。空字典表示已解绑，只有旧记录需要回读原分组配置。
+    resource_binding: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, default=dict)
     # 搜索关键字
     keyword: Mapped[Optional[str]] = mapped_column(String)
     media_source: Mapped[Optional[str]] = mapped_column(String, index=True)
@@ -166,6 +170,14 @@ class Subscribe(Base):
         Index("ix_subscribe_type_date", "type", "date"),
         Index("ix_subscribe_media_identity", "media_source", "media_id"),
     )
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        分组的内部身份校验信息不得通过通用模型字典对外传递。
+        """
+        values = super().to_dict()
+        values.pop("resource_binding", None)
+        return values
 
     @classmethod
     def _identity_condition(

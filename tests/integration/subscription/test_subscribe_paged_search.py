@@ -20,6 +20,7 @@ from app.application.download.failures import DownloadFailureSnapshot
 from app.application.download.pending import DownloadPendingSnapshot
 from app.application.history import get_download_owner
 from app.application.site.observation import report_site_search_outcome, report_site_search_page
+from app.application.subscription.activity import SubscriptionActivityRun
 from app.application.subscription.contract import SUBSCRIPTION_CREATED, SubscriptionSnapshot, build_subscribe_meta
 from app.application.subscription.priority import (
     build_full_pack_first_no_exists,
@@ -1038,6 +1039,7 @@ def resource_search(subscription, monkeypatch):
     scope = subscription
     scope.current["value"] = replace(
         scope.initial, username="admin", owner_identity="account", total_episode=2, lack_episode=2,
+        resource_sources=["builtin.bt", "Demo/online"],
     )
     scope.user = SimpleNamespace(is_active=True, is_superuser=True, notification_identity="account", account_type="local")
     scope.chain.user_repository = SimpleNamespace(get_auth_by_name=lambda **_params: SimpleNamespace(user=scope.user))
@@ -1087,7 +1089,7 @@ def _version(episode=None, *, source="online", season=1):
 @pytest.fixture
 def subscription_group(resource_search, monkeypatch):
     """
-    使用真实订阅编排与内存持久化边界，模拟本人整季锚点和可原子修改的宿主配置。
+    使用真实订阅编排与内存持久化边界，模拟本人整季锚点和旧版分组配置。
     """
     from app.domain.resources import SearchRequest, SubscriptionGroup
     from app.schemas.search import ResourceGroupSubscription
@@ -1100,15 +1102,16 @@ def subscription_group(resource_search, monkeypatch):
     repository.async_list = AsyncMock(side_effect=lambda: [scope.current["value"]])
     scope.storage = {SystemConfigKey.SubscribeResourceGroups: {"expired": {}}}
 
-    async def commit(key, mutation):
-        """
-        不允许配置交付期间修改共享快照对象。
-        """
-        _, scope.storage[key] = mutation(scope.storage.get(key))
-
-    scope.save = AsyncMock(side_effect=commit)
-    config = SimpleNamespace(get=scope.storage.get, async_update_atomically=scope.save)
+    config = SimpleNamespace(get=scope.storage.get)
     monkeypatch.setattr(subscribe_resources, "get_configured_system_config", lambda: config)
+    scope.options = [
+        {"id": "Demo/online", "can_search": True, "can_bind": True},
+        {"id": "Demo/backup", "can_search": True, "can_bind": True},
+        {"id": "builtin.bt", "can_search": True, "can_bind": False},
+    ]
+    monkeypatch.setattr("app.chain.search.resources.subscription_source_options", lambda *_args: scope.options)
+    scope.save = Mock(wraps=scope.chain._SubscribeChain__apply_subscribe_update)
+    monkeypatch.setattr(scope.chain, "_SubscribeChain__apply_subscribe_update", scope.save)
     group = SubscriptionGroup(
         plugin_id="Demo", source_id="online", type_id="test.video", scope_id="voice-one", title="配音",
     )
@@ -1125,15 +1128,19 @@ def subscription_group(resource_search, monkeypatch):
         assert bind == (request.action == "bind")
         return group.model_copy(update={"scope_id": "voice-" + request.group_id}), context, "revision"
 
-    monkeypatch.setattr(subscribe_resources, "SearchChain", lambda: SimpleNamespace(resource_subscription_anchor=resolve))
+    monkeypatch.setattr(subscribe_resources, "SearchChain", lambda: SimpleNamespace(
+        resource_subscription_anchor=resolve, pluginmanager=scope.search.pluginmanager,
+    ))
     scope.create = AsyncMock()
 
-    async def apply(action="bind", group_id="one"):
+    async def apply(action="bind", group_id="one", resource_sources=None):
         """
         模拟网页管理员从确认框提交。
         """
         return await subscribe_resources.manage_resource_group(
-            scope.chain, scope.create, anchor.model_copy(update={"action": action, "group_id": group_id}),
+            scope.chain, scope.create, anchor.model_copy(update={
+                "action": action, "group_id": group_id, "resource_sources": resource_sources,
+            }),
             user_id=1, username="admin", identity="account",
         )
 
@@ -1147,19 +1154,21 @@ async def test_group_switch_revokes_old_scan_and_unbind_preserves_subscription(s
     复用本人订阅，绑定切换中撤销旧扫描，解除后继续普通订阅。活动编号不同不能继承。
     """
     scope = subscription_group
-    assert (await scope.apply("inspect")).model_dump() == {"subscription_id": 31}
+    assert (await scope.apply("inspect")).model_dump() == {
+        "subscription_id": 31, "target_source_key": "Demo/online", "resource_sources": ["builtin.bt", "Demo/online"],
+    }
     assert (await scope.apply()).scope_id == "voice-one"
-    assert set(scope.storage[SystemConfigKey.SubscribeResourceGroups]) == {"active"}
-    assert (await scope.apply("inspect")).scope_id == "voice-one"
-    bound = scope.storage[SystemConfigKey.SubscribeResourceGroups]["active"]["group"]
+    assert (await scope.apply("inspect")).source_key == "Demo/online"
+    original = scope.current["value"]
+    bound = original.resource_binding
     for field in ("plugin_id", "source_id", "type_id"):
-        previous = bound[field]
-        bound[field] = "other"
+        changed = bound | {"group": bound["group"] | {field: "other"}}
+        scope.current["value"] = replace(original, resource_binding=changed)
         status = await scope.apply("inspect")
         assert status.title == "配音" and "scope_id" not in status.model_dump()
         with pytest.raises(ValueError):
             await scope.apply("unbind")
-        bound[field] = previous
+    scope.current["value"] = original
 
     async def change(*_, **kwargs):
         """
@@ -1177,10 +1186,14 @@ async def test_group_switch_revokes_old_scan_and_unbind_preserves_subscription(s
     assert (await scope.apply("inspect")).scope_id == "voice-two"
     old = scope.current["value"]
     scope.current["value"] = replace(old, activity_key="new")
-    assert (await scope.apply("inspect")).scope_id is None
+    with pytest.raises(ValueError):
+        await scope.apply("inspect")
     scope.current["value"] = old
-    assert (await scope.apply("unbind", "two")).model_dump() == {"subscription_id": 31}
-    assert scope.storage[SystemConfigKey.SubscribeResourceGroups] == {}
+    assert (await scope.apply("unbind", "two")).model_dump() == {
+        "subscription_id": 31, "target_source_key": "Demo/online", "resource_sources": ["builtin.bt"],
+    }
+    assert scope.current["value"].resource_binding == {}
+    assert set(scope.storage[SystemConfigKey.SubscribeResourceGroups]) == {"expired"}
     scope.create.assert_not_awaited()
 
 
@@ -1211,6 +1224,7 @@ async def test_group_creation_starts_paused_and_activates_only_after_commit(subs
         with pytest.raises(RuntimeError):
             await scope.apply()
         assert scope.current["value"].state == "S"
+        scope.save.side_effect = None
         await _run_resource_search(scope)
         scope.lookup.assert_not_awaited()
     else:
@@ -1227,10 +1241,12 @@ async def test_group_never_reassigns_another_owner_or_resumes_paused_or_filtered
     original = scope.current["value"]
     scope.create.return_value = (31, "订阅已存在")
     scope.current["value"] = replace(original, owner_identity="someone-else")
-    assert (await scope.apply("inspect")).model_dump() == {}
+    assert (await scope.apply("inspect")).model_dump() == {
+        "target_source_key": "Demo/online", "resource_sources": ["builtin.bt"],
+    }
     with pytest.raises(ValueError):
         await scope.apply()
-    for update in ({"state": "S"}, {"sites": [1]}, {"filter": "custom"}, {"activity_key": None}):
+    for update in ({"state": "S"}, {"best_version": 1}, {"episode_group": "custom"}, {"activity_key": None}):
         scope.current["value"] = replace(original, **update)
         with pytest.raises(ValueError):
             await scope.apply()
@@ -1238,7 +1254,266 @@ async def test_group_never_reassigns_another_owner_or_resumes_paused_or_filtered
     scope.user.is_superuser = False
     with pytest.raises(ValueError):
         await scope.apply()
-    scope.save.assert_not_awaited()
+    scope.save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_binding_uses_tv_defaults_and_rejects_unusable_new_subscriptions(subscription_group, monkeypatch):
+    """
+    本剧尚未订阅时返回默认顺序，无法执行指定分组时不残留半成品订阅。
+    """
+    scope = subscription_group
+    scope.chain.subscription_repository.async_list_by_media_identity = AsyncMock(return_value=[])
+    defaults = {"resource_sources": ["Demo/backup", "builtin.bt"], "best_version": True}
+    monkeypatch.setattr(scope.chain, "_SubscribeChain__get_default_subscribe_config",
+                        lambda _media, key: defaults.get(key))
+    assert (await scope.apply("inspect")).resource_sources == defaults["resource_sources"]
+    with pytest.raises(ValueError):
+        await scope.apply()
+    scope.create.assert_not_awaited()
+    defaults.pop("best_version")
+    with pytest.raises(ValueError):
+        await scope.apply(resource_sources=["builtin.bt"])
+    scope.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_binding_rechecks_concurrent_edits_before_commit(subscription_group):
+    """
+    获得行锁时重新检查订阅最新来源，不能覆盖普通编辑页已经生效的选择。
+    """
+    scope = subscription_group
+
+    def race(item, _fields, *, scene, rebase):
+        """
+        模拟事务获取行锁时，另一页面已修改来源。
+        """
+        assert scene == "resource"
+        scope.current["value"] = replace(item, resource_sources=["Demo/backup"])
+        return rebase(scope.current["value"])
+
+    scope.save.side_effect = race
+    with pytest.raises(ValueError):
+        await scope.apply()
+    assert scope.current["value"].resource_sources == ["Demo/backup"]
+    assert scope.current["value"].resource_binding is None
+
+
+@pytest.mark.asyncio
+async def test_bound_source_and_order_change_together(subscription_group):
+    """
+    绑定必须包含目标来源，单来源解除必须显式确认后续顺序，且分组专属来源不能变为普通搜索。
+    """
+    scope = subscription_group
+    with pytest.raises(ValueError):
+        await scope.apply(resource_sources=["builtin.bt"])
+    order = ["Demo/online"]
+    assert (await scope.apply(resource_sources=order)).resource_sources == order
+    with pytest.raises(ValueError):
+        await scope.apply("unbind")
+    scope.options[0]["can_search"] = False
+    with pytest.raises(ValueError):
+        await scope.apply("unbind", resource_sources=order)
+    scope.options[0]["can_search"] = True
+    assert (await scope.apply("unbind", resource_sources=order)).resource_sources == order
+    assert scope.current["value"].resource_binding == {}
+
+
+@pytest.mark.asyncio
+async def test_subscription_reads_legacy_group_until_explicit_unbind(subscription_group):
+    """
+    升级旧记录只启用站点和曾经确认的来源。解除后旧分组配置不能重新取得授权。
+    """
+    scope = subscription_group
+    await scope.apply()
+    item = scope.current["value"]
+    scope.storage[SystemConfigKey.SubscribeResourceGroups]["active"] = {
+        key: item.resource_binding[key] for key in ("target", "group")
+    }
+    scope.current["value"] = replace(item, resource_binding=None, resource_sources=None)
+    assert (await scope.apply("inspect")).resource_sources == ["builtin.bt", "Demo/online"]
+    await _run_resource_search(scope)
+    assert scope.lookup.await_args.kwargs["group"].scope_id == "voice-one"
+    assert (await scope.apply("unbind")).resource_sources == ["builtin.bt"]
+    assert (await scope.apply("inspect")).source_key is None
+
+
+@pytest.mark.asyncio
+async def test_subscription_online_only_ignores_site_constraints_and_refresh(resource_search, monkeypatch):
+    """
+    仅选在线来源时不创建站点分页，原有站点、下载器和筛选条件仅用于内置来源。
+    """
+    scope = resource_search
+    item = replace(scope.current["value"], resource_sources=["Demo/online"], sites=[1], include="1080p",
+                   filter_groups=["test"], custom_words="Example", downloader="BT")
+    scope.current["value"] = item
+    scope.chain.subscription_repository.list = Mock(return_value=[item])
+    assert scope.chain.get_subscribed_sites() is None
+    sync = Mock(side_effect=AssertionError("不应初始化站点搜索"))
+    monkeypatch.setattr(scope.search, "_sync_indexers", sync)
+    activity = SubscriptionActivityRun(item, "search", "manual")
+    monkeypatch.setattr(subscribe_resources, "current_activity_run", lambda: activity)
+    scope.lookup.return_value = [_version(1), _version(2)]
+    scope.delivery.return_value = "receipt"
+    await _run_resource_search(scope)
+    sync.assert_not_called()
+    assert scope.current["value"].note == [1, 2]
+    assert activity.counts["discovered"] == activity.counts["submitted"] == 2
+    assert activity.counts["sites"] == 0
+    assert "item-1" not in str(activity.details["resources"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["file", None])
+async def test_subscription_consumes_ordered_sources_once_per_episode(subscription_group, monkeypatch, receipt):
+    """
+    指定来源优先，站点位于中间，最后的普通来源只能检索没有尝试过的集。无回执也不能重复交付。
+    """
+    scope = subscription_group
+    order = ["Demo/online", "builtin.bt", "Demo/backup"]
+    await scope.apply(resource_sources=order)
+    scope.chain.subscription_repository.list = Mock(return_value=[scope.current["value"]])
+    assert scope.chain.get_subscribed_sites() is None
+    calls = []
+
+    async def lookup(*_args, **kwargs):
+        """
+        分组只传给第一个来源，后续来源只查询本轮仍可交付的第二集。
+        """
+        key = kwargs["source_key"]
+        calls.append((key, kwargs["episodes"], kwargs["group"] is not None))
+        return [_version(1)] if key == order[0] else [_version(2, source="backup")]
+
+    scope.lookup.side_effect = lookup
+    scope.delivery.side_effect = [receipt, "file:backup"]
+    monkeypatch.setattr(scope.search, "_sync_indexers",
+                        lambda _sites, **_kwargs: calls.append(("builtin.bt",)) or [])
+    await _run_resource_search(scope)
+    assert calls == [(order[0], (1, 2), True), ("builtin.bt",), (order[-1], (2,), False)]
+    assert [call.kwargs["group"] is not None for call in scope.delivery.await_args_list] == [True, False]
+    assert scope.current["value"].note == ([1, 2] if receipt else [2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["file", None])
+async def test_subscription_mid_order_sites_submit_only_outstanding_targets(resource_search, monkeypatch, receipt):
+    """
+    在线来源先处理第一集。站点照常分页检索并下载第二集，后续来源不能重复尝试这两集。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], resource_sources=["Demo/online", "builtin.bt", "Demo/backup"])
+    scope.lookup.return_value = [_version(1)]
+    scope.delivery.return_value = receipt
+    monkeypatch.setattr(scope.search, "_sync_indexers", lambda _sites, **_kwargs: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(scope.search, "get_search_page_size", lambda **_params: 100)
+
+    def request(**params):
+        """
+        站点同时返回两集，检验前序来源的占用不会被低优先级来源重复提交。
+        """
+        assert params["page"] == 0
+        report_site_search_outcome(attempted=True, outcome="success")
+        report_site_search_page(raw_count=2, has_more=False)
+        return [
+            TorrentInfo(site=1, site_name="A", title=f"Example Show S01E{episode:02d}",
+                        enclosure=f"https://site.example/download?id={episode}", pri_order=100)
+            for episode in (1, 2)
+        ]
+
+    monkeypatch.setattr(scope.search, "search_site_torrents", request)
+    await _run_resource_search(scope)
+    scope.download.download_single.assert_called_once()
+    assert scope.download.download_single.call_args.args[0].meta_info.episode_list == [2]
+    scope.lookup.assert_awaited_once()
+    assert scope.current["value"].note == ([1, 2] if receipt else [2])
+
+
+@pytest.mark.asyncio
+async def test_mid_order_sites_do_not_replace_unconfirmed_targets_with_full_pack(resource_search, monkeypatch):
+    """
+    第一集已交付但回执丢失时，站点整季包也只能下载剩余目标。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], resource_sources=["Demo/online", "builtin.bt"])
+    scope.lookup.return_value = [_version(1)]
+    scope.delivery.return_value = None
+    monkeypatch.setattr(scope.search, "_sync_indexers", lambda _sites, **_kwargs: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(scope.search, "get_search_page_size", lambda **_params: 100)
+
+    def request(**_params):
+        """
+        只提供一个可拆分的整季候选。
+        """
+        report_site_search_outcome(attempted=True, outcome="success")
+        report_site_search_page(raw_count=1, has_more=False)
+        return [TorrentInfo(site=1, site_name="A", title="Example Show S01 Complete",
+                            enclosure="https://site.example/download?id=pack", pri_order=100)]
+
+    def submit(context, *, episodes, **_params):
+        """
+        与真实下载器提交回执相同，记录已选中的文件，不能把种子包含的全部文件都算作已下载。
+        """
+        assert episodes == {2}
+        context.selected_episodes = sorted(episodes)
+        return "file:pack"
+
+    scope.download.download_single.side_effect = submit
+    monkeypatch.setattr(scope.search, "search_site_torrents", request)
+    await _run_resource_search(scope)
+    scope.download.download_single.assert_called_once()
+    assert scope.current["value"].note == [2]
+
+
+@pytest.mark.asyncio
+async def test_subscription_stops_when_higher_priority_source_satisfies_all_targets(resource_search, monkeypatch):
+    """
+    前序来源已交付全部缺集时不应初始化后续来源。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], resource_sources=["Demo/online", "builtin.bt"])
+    scope.lookup.return_value = [_version(1), _version(2)]
+    scope.delivery.return_value = "file"
+    sites = Mock(side_effect=AssertionError("不能再搜索站点"))
+    monkeypatch.setattr(scope.search, "_sync_indexers", sites)
+    await _run_resource_search(scope)
+    sites.assert_not_called()
+    assert scope.current["value"].note == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_subscription_revokes_downstream_site_search_after_reordering(resource_search, monkeypatch):
+    """
+    在前一来源检索时移除站点，旧扫描既不能提交，也不能按旧顺序检索站点。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], resource_sources=["Demo/online", "builtin.bt"])
+
+    async def revoke(*_args, **_kwargs):
+        """
+        异步候选返回前，用户删除本订阅的站点授权。
+        """
+        scope.current["value"] = replace(scope.current["value"], resource_sources=["Demo/online"])
+        return [_version(1)]
+
+    scope.lookup.side_effect = revoke
+    sites = Mock(side_effect=AssertionError("不能再搜索站点"))
+    monkeypatch.setattr(scope.search, "_sync_indexers", sites)
+    await _run_resource_search(scope)
+    scope.lookup.assert_awaited_once()
+    scope.delivery.assert_not_awaited()
+    sites.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", [None, ["builtin.bt"]])
+async def test_subscription_never_enables_unselected_online_sources(resource_search, order):
+    """
+    未配置旧订阅与只选择站点的订阅均不查询在线来源。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(scope.current["value"], resource_sources=order)
+    await _run_resource_search(scope)
+    scope.lookup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1323,13 +1598,12 @@ async def test_subscription_movie_requires_final_receipt(resource_search, succes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields", [
-    {"state": "S"}, {"state": "P"}, {"sites": [1]}, {"owner_identity": "replaced"},
-    {"include": "1080p"}, {"filter_groups": ["test"]}, {"best_version": 1},
-    {"custom_words": "Example"}, {"downloader": "BT"}, {"episode_group": "other"},
+    {"state": "S"}, {"state": "P"}, {"owner_identity": "replaced"}, {"best_version": 1},
+    {"episode_group": "other"}, {"media_category_id": 11},
 ])
 async def test_subscription_does_not_bypass_policy(resource_search, fields):
     """
-    暂停、待定、失效归属和无法落实的原有站点条件均不查询在线来源。
+    暂停、待定、失效归属和无法落实的媒体条件均不查询在线来源。
     """
     scope = resource_search
     scope.current["value"] = replace(scope.current["value"], **fields)
@@ -1340,7 +1614,7 @@ async def test_subscription_does_not_bypass_policy(resource_search, fields):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["pause", "disable", "demote", "filter", "library"])
+@pytest.mark.parametrize("change", ["pause", "disable", "demote", "filter", "library", "order"])
 async def test_subscription_rechecks_permission_after_search(resource_search, change):
     """
     检索期间用户被停用、撤权，订阅被暂停、修改或目标已入库时不再提交。
@@ -1355,6 +1629,8 @@ async def test_subscription_rechecks_permission_after_search(resource_search, ch
             scope.user.is_active = False
         elif change == "demote":
             scope.user.is_superuser = False
+        elif change == "order":
+            scope.current["value"] = replace(scope.current["value"], resource_sources=["builtin.bt"])
         elif change == "library":
             scope.download._media_exists_with_server_cache.return_value = ExistMediaInfo(seasons={1: [1]})
         else:

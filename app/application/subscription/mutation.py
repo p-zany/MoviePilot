@@ -29,6 +29,7 @@ from app.application.subscription.contract import (
     SubscriptionHistoryStagingPort,
     SubscriptionPatch,
     SubscriptionSnapshot,
+    SubscriptionSourceConflictError,
 )
 from app.application.subscription.delete import AsyncUnitOfWork
 from app.application.subscription.observability import subscription_log_scope
@@ -344,6 +345,10 @@ class SubscriptionMutationService:
             return None
         old = subscribe.to_dict()
         try:
+            if "resource_sources" in payload:
+                current = await self._repository.async_get_for_update(subscribe_id)
+                if not current or current != subscribe or not self.can_access(current, actor):
+                    raise SubscriptionSourceConflictError("订阅或已绑定的范围已变化，请刷新后重试")
             updated = await self._repository.async_stage_update(
                 subscribe_id,
                 _normalized_subscription_patch(subscribe, payload),

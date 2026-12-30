@@ -818,7 +818,7 @@ def resource_search(manual_owner, monkeypatch):
         search=AsyncMock(side_effect=search), expand_group=AsyncMock(return_value=ResourceExpansion(items=())),
     )
     registry.replace("Sample", ResourceCapabilities(
-        types=(ResourceType(type_id="video.clip", name="视频"),), sources=(source,),
+        types=(ResourceType(type_id="video.clip", name="视频", subscription_media_types=("电视剧",)),), sources=(source,),
     ))
     owner, _, _ = manual_owner
     monkeypatch.setattr(owner, "pluginmanager", SimpleNamespace(resource_registry=registry))

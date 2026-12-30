@@ -8,6 +8,7 @@ from fastapi import Body, Depends, HTTPException, Query
 
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import get_current_active_superuser_async
+from app.api.dependencies.sources import check_default_sources, get_subscription_bearer
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
 from app.application.configuration import (
@@ -18,6 +19,7 @@ from app.application.messaging.channel.settings import ChannelSettingsConflict, 
 from app.application.settings.service import (
     SystemSettingConflictError,
     SystemSettingsService,
+    resolve_setting_spec,
 )
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import ValueData as _SchemaValueData
@@ -78,6 +80,7 @@ async def set_setting(
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     runtime: HostRuntime = Depends(get_host_runtime),
     expected_revision: Annotated[str | None, Query(description="通知模板保存必须携带读取时的修订标识")] = None,
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> _SchemaResponse[Any]:
     """
     更新系统设置（仅管理员）。
@@ -94,6 +97,10 @@ async def set_setting(
         except ValueError as error:
             return _SchemaResponse(success=False, message=str(error))
         return _SchemaResponse(success=True, data=data)
+    try:
+        check_default_sources(key, value, _, bearer)
+    except ValueError as error:
+        return _SchemaResponse(success=False, message=str(error))
     result = await runtime.system.update_setting(key, value)
     return _SchemaResponse(success=result.success, message=result.message or "")
 
@@ -249,11 +256,15 @@ async def update_settings(
     payload: _SchemaSystemSettingsUpdateRequest,
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     runtime: HostRuntime = Depends(get_host_runtime),
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> _SchemaResponse[Any]:
     """
     按替换、字典合并或列表项操作更新一个登记设置。
     """
     try:
+        spec = resolve_setting_spec(payload.setting_key)
+        if spec:
+            check_default_sources(spec.key, payload.value, _, bearer)
         data = await _settings_service(runtime).update(**payload.model_dump())
     except SystemSettingConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error

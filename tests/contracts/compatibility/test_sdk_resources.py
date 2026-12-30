@@ -113,7 +113,7 @@ def test_capabilities_are_optional_for_existing_plugins() -> None:
     """
     旧插件无需实现新方法，也不会默认声明任何资源能力。
     """
-    assert RESOURCE_EXTENSION_API_VERSION == 2
+    assert RESOURCE_EXTENSION_API_VERSION == 3
     base = sdk_plugin._PluginBase
     assert "get_capabilities" not in base.__abstractmethods__
     assert base.get_capabilities(Mock(spec=base)) is None

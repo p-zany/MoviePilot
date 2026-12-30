@@ -18,11 +18,12 @@ from uuid import uuid4
 
 from app.application.subscription.contract import SubscriptionHistorySnapshot, SubscriptionSnapshot
 from app.application.subscription.sitebudget import SubscriptionSearchCancelled, SubscriptionSearchDeferred
+from app.domain.resources import Resource
 from app.runtime.log import logger
 from app.schemas.common import JsonData
 
 RULE_FIELDS = (
-    "include", "exclude", "quality", "resolution", "effect", "sites", "filter_groups",
+    "resource_sources", "include", "exclude", "quality", "resolution", "effect", "sites", "filter_groups",
     "best_version", "best_version_full", "start_episode", "total_episode", "custom_words",
     "audio_quality", "audio_format", "min_bitrate", "min_bit_depth", "min_sample_rate",
 )
@@ -272,10 +273,18 @@ class SubscriptionActivityRun:
         """
         按站点和资源稳定键去重，保留标题、阶段和用户可理解的原因。
         """
-        torrent = getattr(context, "torrent_info", context)
-        site_id = getattr(torrent, "site", None)
-        title = str(getattr(torrent, "title", ""))[:500]
-        key = hashlib.sha256(f"{site_id}:{getattr(torrent, 'tid', None) or title}".encode()).hexdigest()[:32]
+        if isinstance(context, Resource):
+            # 在线来源不持久化插件返回的标题、链接、扩展属性或原始资源编号。
+            site = context.source_name or context.source_id
+            title = f"第 {context.season} 季 第 {context.episodes[0]} 集" if context.episodes else "电影"
+            identity = f"resource:{context.source_id}:{context.type_id}:{context.resource_id}"
+        else:
+            torrent = getattr(context, "torrent_info", context)
+            site_id = getattr(torrent, "site", None)
+            site = str(getattr(torrent, "site_name", "") or "")
+            title = str(getattr(torrent, "title", ""))[:500]
+            identity = f"{site_id}:{getattr(torrent, 'tid', None) or title}"
+        key = hashlib.sha256(identity.encode()).hexdigest()[:32]
         with self._lock:
             previous = self._resources.get(key)
             if key not in self._related:
@@ -310,7 +319,7 @@ class SubscriptionActivityRun:
             self._make_detail_room(key, decision)
             if key in self._resources or len(self._resources) < DETAIL_LIMIT:
                 self._resources[key] = {
-                    "resource_id": key, "title": title, "site": str(getattr(torrent, "site_name", "") or ""),
+                    "resource_id": key, "title": title, "site": site,
                     "decision": decision, "reason": reason,
                     "subscription_download": copy.deepcopy(getattr(context, "subscription_download", None)
                                                            or (previous or {}).get("subscription_download"))
@@ -464,7 +473,7 @@ class SubscriptionActivityService:
             run.status = "completed"
         elif run.counts.get("download_failed"):
             run.status = "failed"
-            run.details["reason"] = "本轮下载提交未成功，可在资源详情中查看处理结果"
+            run.details["reason"] = "本轮资源交付未成功，可在资源详情中查看处理结果"
         elif failures and failures == run.counts["sites"]:
             run.status = "failed"
             run.details["reason"] = "本轮站点请求均未成功，可在站点详情和运行日志中查看"
@@ -509,7 +518,7 @@ class SubscriptionActivityService:
             raise
         except SubscriptionSearchCancelled:
             run.status = "cancelled"
-            run.details["reason"] = "本轮处理已停止，已提交的下载保持有效"
+            run.details["reason"] = "本轮处理已停止，已提交的资源保持有效"
             raise
         except Exception:
             run.status = "failed"

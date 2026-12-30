@@ -20,6 +20,7 @@ from app.chain.mediaserver import MediaServerChain
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.chain.subscribe.identity import subscribe_recognize_kwargs
 from app.chain.subscribe.notify import _subscription_share_snapshot
+from app.chain.subscribe.policy import accepts_site_refresh
 from app.chain.tmdb import TmdbChain
 from app.domain.context import (
     MediaInfo,
@@ -174,7 +175,7 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
         for subscribe in self.subscription_repository.list() or []:
             if not media_enabled(subscribe.type) or (mtype is not None and subscribe.type != mtype):
                 continue
-            if subscribe.state not in states:
+            if subscribe.state not in states or not accepts_site_refresh(subscribe):
                 continue
             if subscribe.type == MediaType.MUSIC.value:
                 if available is None:

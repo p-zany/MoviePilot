@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple, cast
 
+from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.lookup import subscription_identity
 from app.application.subscription.write import (
     SubscriptionBatchWritePort,
@@ -25,9 +26,11 @@ from app.chain.subscribe.identity import (
     media_recognize_kwargs,
     resolve_converted_tmdb_target,
 )
+from app.chain.subscribe.policy import supports_online_target
 from app.domain.context import MediaInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
+from app.domain.resources import BUILTIN_BT_SOURCE_ID, validate_source_keys
 from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
@@ -38,6 +41,26 @@ from app.schemas.types import (
     MediaType,
     NotificationChannel,
 )
+
+
+def _source_target_error(context: _SubscribeCreateContext) -> str | None:
+    """
+    以最终识别结果和默认规则核对仅选择在线来源的目标，不擅自加入 PT。
+
+    :param context: 已经过识别、默认设置合并的订阅
+    :return: 不兼容时返回可公开提示，其他情况为空
+    """
+    sources = context.options.get("resource_sources")
+    if not sources or BUILTIN_BT_SOURCE_ID in sources:
+        return None
+    target = SubscriptionSnapshot(
+        id=0, name=context.title, media_source=context.media_source,
+        best_version=context.options.get("best_version"), episode_group=context.episode_group,
+        media_category_id=context.options.get("media_category_id"), media_category=context.options.get("media_category"),
+    )
+    if not supports_online_target(target):
+        return "当前目标无法使用在线来源，请选择 PT 站点或调整订阅规则"
+    return None
 
 
 def _build_post_commit_callback(
@@ -140,6 +163,11 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             if not kwargs.get("filter_groups")
             else kwargs.get("filter_groups"),
         }
+        if mtype in (MediaType.TV, MediaType.MOVIE):
+            sources = kwargs.get("resource_sources")
+            if sources is None:
+                sources = self._SubscribeChain__get_default_subscribe_config(mtype, "resource_sources")
+            defaults["resource_sources"] = validate_source_keys(sources) if sources is not None else [BUILTIN_BT_SOURCE_ID]
         if "search_interval" not in kwargs:
             # 旧配置可能绕过当前设置校验，非法周期不能写入新订阅。
             interval = self._SubscribeChain__get_default_subscribe_config(mtype, "search_interval")
@@ -605,6 +633,11 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
                 "media_id": context.media_id,
             }
         )
+        if mediainfo.type == MediaType.MUSIC:
+            context.options.pop("resource_sources", None)
+        elif not context.options.get("owner_identity") and context.options.get("resource_sources") is None:
+            # 未绑定账号的外部入口无权继承管理员的扩展来源。
+            context.options["resource_sources"] = [BUILTIN_BT_SOURCE_ID]
         if mediainfo.type is not None:
             context.options.update(self._SubscribeChain__get_default_kwargs(mediainfo.type, **context.options))
 
@@ -775,6 +808,8 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
         if error:
             return None, error
         self._SubscribeChain__finalize_subscribe_create_context(context)
+        if error := _source_target_error(context):
+            return None, error
         return self._SubscribeChain__persist_subscribe_create(context, _authorize)
 
     async def async_add(
@@ -869,7 +904,7 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
         if error:
             return None, error
         await self._SubscribeChain__async_finalize_subscribe_create_context(context)
-        return context, None
+        return context, _source_target_error(context)
 
     async def async_add_batch(
         self,

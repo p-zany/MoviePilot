@@ -24,11 +24,38 @@ from app.domain.context import (
     TorrentInfo as _TorrentInfo,
 )
 from app.domain.meta.metabase import MetaBase
+from app.domain.resources import BUILTIN_BT_SOURCE_ID
 from app.runtime.log import logger
 from app.schemas.mediaserver import NotExistMediaInfo as _SchemaNotExistMediaInfo
 from app.schemas.types import (
+    MediaSource,
     MediaType,
 )
+
+
+def supports_online_target(item: SubscriptionSnapshot) -> bool:
+    """
+    扩展交付当前只支持默认编排的普通 TMDb 订阅。站点、下载器和种子筛选只约束内置来源。
+
+    :param item: 拟创建、修改或执行的订阅快照
+    :return: 来源契约能否表达所选媒体、范围与交付条件
+    """
+    return item.media_source == MediaSource.TMDB and not (
+        item.best_version or item.episode_group or item.media_category_id or item.media_category
+    )
+
+
+def accepts_site_refresh(subscribe: SubscriptionSnapshot) -> bool:
+    """
+    RSS 只有站点候选，仅为站点优先的订阅执行。其他顺序由完整的主动搜索负责。
+
+    :param subscribe: 当前订阅快照
+    :return: 内置站点是否为首选来源
+    """
+    if subscribe.type not in (MediaType.MOVIE.value, MediaType.TV.value):
+        return True
+    order = getattr(subscribe, "resource_sources", None)
+    return order is None or bool(order and order[0] == BUILTIN_BT_SOURCE_ID)
 
 
 def _prepare_batch_missing(no_exists: Dict[Union[int, str], Dict[int, _SchemaNotExistMediaInfo]], mediakey: Union[int, str], targets: set[str]) -> Dict[Union[int, str], Dict[int, _SchemaNotExistMediaInfo]]:
@@ -599,7 +626,12 @@ class SubscribePolicyOwner(_SubscribePriorityPolicyOwner):
             "filter_groups",
             "custom_words",
         )
-        return any(getattr(prepared, field) != getattr(current, field) for field in fields)
+        if any(getattr(prepared, field) != getattr(current, field) for field in fields):
+            return True
+        # 只有影视订阅支持选源。音乐下载和 RSS 复核只使用上面的原生条件。
+        return prepared.type in (MediaType.MOVIE.value, MediaType.TV.value) and (
+            prepared.resource_sources != current.resource_sources or prepared.resource_binding != current.resource_binding
+        )
 
     def _SubscribeChain__revalidate_download_contexts(
         self,

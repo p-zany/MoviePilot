@@ -30,6 +30,8 @@ class SubscribeHistory(Base):
     type: Mapped[Optional[str]] = mapped_column(String)
     # 自定义定时搜索间隔（小时）；空值跟随系统
     search_interval: Mapped[Optional[int]] = mapped_column(Integer)
+    # 影视订阅按此顺序尝试来源。未指定的旧记录不继承后来的默认设置。
+    resource_sources: Mapped[Optional[list[str]]] = mapped_column(JSON)
     # 搜索关键字
     keyword: Mapped[Optional[str]] = mapped_column(String)
     media_source: Mapped[Optional[str]] = mapped_column(String, index=True)

@@ -2,6 +2,7 @@
 订阅更新显式清空可选设置的回归测试。
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Optional
 
@@ -9,6 +10,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.endpoints.subscribe import update_subscribe
+from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.mutation import SubscriptionMutationService
 from app.db.adapters.outbox import SqlAlchemyAsyncOutboxDispatchStore, SqlAlchemyAsyncOutboxStager
 from app.db.adapters.subscription import SessionSubscriptionRepository
@@ -39,42 +41,19 @@ OPTIONAL_SETTINGS = {
 }
 
 
-class _SubscribeRow:
-    """
-    提供更新端点所需字段的最小订阅替身。
-    """
-
-    def __init__(self) -> None:
-        """
-        构造包含已有分辨率限制的订阅。
-        """
-        self.id = 1
-        self.username = "alice"
-        self.type = "电影"
-        self.resolution = "4K"
-        self.total_episode = 0
-        self.lack_episode = 0
-
-    def to_dict(self) -> dict:
-        """
-        返回当前订阅快照。
-        """
-        return dict(self.__dict__)
-
-
 class _MutationService:
     """
     记录端点交给订阅写服务的更新 payload。
     """
 
-    def __init__(self, subscribe: _SubscribeRow) -> None:
+    def __init__(self, subscribe: SubscriptionSnapshot) -> None:
         """
         保存订阅替身并初始化待观察的更新载荷。
         """
         self.subscribe = subscribe
         self.payload = None
 
-    async def get_accessible(self, _subscribe_id: int, _actor) -> _SubscribeRow:
+    async def get_accessible(self, _subscribe_id: int, _actor) -> SubscriptionSnapshot:
         """
         返回当前用户可访问的订阅。
         """
@@ -86,7 +65,7 @@ class _MutationService:
         """
         old = self.subscribe.to_dict()
         self.payload = dict(payload)
-        self.subscribe.__dict__.update(payload)
+        self.subscribe = replace(self.subscribe, **payload)
         return SimpleNamespace(
             old=old,
             new=self.subscribe.to_dict(),
@@ -101,8 +80,13 @@ async def test_update_subscribe_clears_explicit_optional_setting(field, previous
     """
     表单空字符串与 JSON null 都应显式清空旧设置，包含历史纯空格识别词。
     """
-    subscribe = _SubscribeRow()
-    setattr(subscribe, field, previous)
+    subscribe = replace(
+        SubscriptionSnapshot(
+            id=1, name="清空设置测试", username="alice", type=MediaType.MOVIE.value,
+            resolution="4K", total_episode=0, lack_episode=0,
+        ),
+        **{field: previous},
+    )
     mutation = _MutationService(subscribe)
     raw = {"id": 1, field: empty}
     subscribe_in = Subscribe.model_validate(raw)
@@ -116,7 +100,7 @@ async def test_update_subscribe_clears_explicit_optional_setting(field, previous
     assert response.success is True
     assert field in subscribe_in.model_fields_set
     assert mutation.payload == {field: None, "username": "alice"}
-    assert getattr(subscribe, field) is None
+    assert getattr(mutation.subscribe, field) is None
     assert raw == {"id": 1, field: empty}
 
 

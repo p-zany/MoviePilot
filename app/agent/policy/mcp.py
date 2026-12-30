@@ -791,6 +791,16 @@ def _apply_field_descriptions(schema: Mapping[str, Any]) -> dict[str, Any]:
     return rewritten
 
 
+def _mcp_input_properties(properties: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    在展开模型引用前排除需要本人在网页授权的可选字段，保留 REST 接口的完整声明。
+    """
+    return {
+        key: field for key, field in properties.items()
+        if not isinstance(field, Mapping) or field.get("x-moviepilot-web-only") is not True
+    }
+
+
 def _rewrite_schema_refs(
     schema: Mapping[str, Any],
     *,
@@ -819,7 +829,7 @@ def _rewrite_schema_refs(
     for key, value in schema.items():
         if isinstance(value, Mapping):
             rewritten[key] = _rewrite_schema_refs(
-                value,
+                _mcp_input_properties(value) if key == "properties" else value,
                 components=components,
                 definitions=definitions,
             )

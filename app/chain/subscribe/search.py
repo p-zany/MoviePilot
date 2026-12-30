@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Callable, Optional, cast
@@ -306,6 +307,36 @@ def _process_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscript
     if should_skip or checked_subscribe is None:
         return checked_subscribe
     subscribe = checked_subscribe
+    # 启动和订阅队列初始化不需要加载资源交付链。
+    from app.chain.subscribe.resources import run_subscription_sources
+
+    if execution_context:
+        execution_context.incremental_search = True
+    target = replace(target, subscribe=subscribe)
+    scan = run_subscription_sources(
+        owner, target, searchchain, download_chain, execution_context,
+        partial(_run_site_search, owner, subscribe, searchchain, target, rule_key, execution_context,
+                download_chain, target_key),
+    )
+    if not runtime_stop_state.is_system_stopped and not (execution_context and execution_context.should_stop()):
+        _finish_paged_subscription(owner, subscribe, target)
+    if execution_context:
+        execution_context.scan_finished = not execution_context.should_stop() and not runtime_stop_state.is_system_stopped
+        execution_context.result_message = (scan.cooldown_text() or None) if scan else None
+        execution_context.report_phase("finished")
+    return cast(Optional[SubscriptionSnapshot], owner.subscription_repository.get(subscribe.id))
+
+
+def _run_site_search(
+    owner: _SubscribeOwnerBase, subscribe: SubscriptionSnapshot, searchchain: SearchChain,
+    target: SubscriptionSearchTarget, rule_key: SystemConfigKey, execution_context: Optional[SubscriptionExecutionContext],
+    download_chain: DownloadChain, target_key: str, excluded: set[str], has_fallback: bool,
+) -> SearchScan:
+    """
+    原生站点在轮到自身时才初始化分页和筛选条件，保留原有任务恢复、退避与候选复核。
+    """
+    if not isinstance(target.media, MediaInfo):
+        raise ValueError("增量搜索仅适用于影视订阅")
     dynamic_rule_groups = subscribe.best_version and target.media.type == MediaType.TV
     candidate_filter: Callable[[list[Context]], list[Context]] = partial(
         cast(Any, owner)._filter_search_contexts,
@@ -339,8 +370,8 @@ def _process_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscript
                       prefer_complete=prefer_initial_pack, complete_scan=strategy == "full",
                       candidate_cooldowns=partial(_subscription_candidate_cooldowns, download_chain, subscribe,
                                                   owner.get_subscribe_source_keyword(subscribe)))
-    if execution_context:
-        execution_context.incremental_search = True
+    if excluded:
+        scan.collection.settle(excluded)
 
     def submit(contexts: list[Context], ready: set[str]) -> set[str]:
         """
@@ -374,18 +405,13 @@ def _process_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscript
                                           downloads=downloads, lefts=lefts)
         return settled
 
-    # 启动和订阅队列初始化不需要加载资源交付链。
-    from app.chain.subscribe.resources import supplement_resources
-
-    scan.run(submit)
-    supplement_resources(owner, target, scan, download_chain)
-    if not runtime_stop_state.is_system_stopped and not (execution_context and execution_context.should_stop()):
-        _finish_paged_subscription(owner, subscribe, target)
-    if execution_context:
-        execution_context.scan_finished = not execution_context.should_stop() and not runtime_stop_state.is_system_stopped
-        execution_context.result_message = scan.cooldown_text() or None
-        execution_context.report_phase("finished")
-    return cast(Optional[SubscriptionSnapshot], owner.subscription_repository.get(subscribe.id))
+    try:
+        scan.run(submit)
+    except SubscriptionSiteSearchFailed:
+        if not scan.ended or not has_fallback:
+            raise
+        logger.warning(f"订阅 {subscribe.id} 站点搜索失败，继续检查后续来源")
+    return scan
 
 
 def _ensure_execution_active(

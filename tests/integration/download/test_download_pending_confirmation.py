@@ -27,6 +27,7 @@ from app.application.download.pending import (
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.chain.download.facade import DownloadChain
 from app.chain.subscribe.facade import SubscribeChain
+from app.chain.subscribe.metadata import SubscriptionSearchTarget
 from app.chain.transfer.facade import TransferChain
 from app.db.adapters.download import (
     TransactionalDownloadFailureRepository,
@@ -875,7 +876,7 @@ def test_paged_subscription_search_stops_paging_after_movie_becomes_pending(monk
     )
     meta = MetaInfo("Inception 2010")
     meta.type = MediaType.MOVIE
-    target = SimpleNamespace(subscribe=subscribe, meta=meta, media=movie, media_key="tmdb:27205", missing={})
+    target = SubscriptionSearchTarget(subscribe=subscribe, meta=meta, media=movie, media_key="tmdb:27205", missing={})
 
     class _StubDownloadChain(DownloadChain):
         """

@@ -22,6 +22,7 @@ from app.domain.resources import (
     ResourceGroup,
     SearchRequest,
     SubscriptionGroup,
+    validate_source_keys,
 )
 from app.domain.search import search_page_signature, search_resource_id
 from app.runtime.extensions.plugin.resources import RegisteredSource, ResourceRegistry
@@ -331,14 +332,91 @@ def _member(item: Resource, anchor: "SearchGroupRequest") -> Optional[ResourceGr
     return next((group for group in item.groups if group.id == anchor.group_id), None)
 
 
+def _subscription_types(
+    registry: ResourceRegistry, source: RegisteredSource, media_type: str,
+) -> set[str]:
+    """
+    只向有对应媒体声明和可用交付方的来源发送订阅查询。单个插件不可用不影响其余来源。
+    """
+    try:
+        return {
+            key for key, item in source.types.items()
+            if media_type in item.subscription_media_types and registry.staged_provider(source, key) is not None
+        }
+    except Exception:  # noqa: BLE001
+        logger.debug(f"来源 {source.source_id} 的订阅交付方不可用")
+        return set()
+
+
+def subscription_source_options(
+    registry: ResourceRegistry, media_type: str,
+) -> list[dict[str, str | bool]]:
+    """
+    从本次注册快照生成可选来源，区分允许普通订阅和只能按组订阅的插件。
+
+    :param registry: 宿主的资源能力注册表
+    :param media_type: 电影或电视剧
+    :return: 可公开展示的来源列表，不含插件对象、注册批次或指定范围
+    """
+    if media_type not in (MediaType.MOVIE.value, MediaType.TV.value):
+        return []
+    result: list[dict[str, str | bool]] = [
+        {"id": BUILTIN_BT_SOURCE_ID, "name": "PT 站点", "can_search": True, "can_bind": False},
+    ]
+    for source in registry.source_snapshot():
+        if not _subscription_types(registry, source, media_type):
+            continue
+        try:
+            validate_source_keys([source.source_key])
+            search = inspect.iscoroutinefunction(getattr(source.source, "search_subscription", None))
+            bind = media_type == MediaType.TV.value and inspect.iscoroutinefunction(
+                getattr(source.source, "search_group_subscription", None),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug(f"来源 {source.source_id} 的订阅声明不可用")
+            continue
+        if (search or bind) and registry.is_current(source):
+            result.append({"id": source.source_key, "name": source.source_name, "can_search": search, "can_bind": bind})
+    return result
+
+
+def validate_subscription_sources(
+    registry: ResourceRegistry, media_type: str, sources: list[str], *,
+    bound_key: str | None = None, existing: list[str] | None = None,
+) -> None:
+    """
+    校验新授权。编辑时可保留暂不可用的原有来源，指定范围的来源不得无意转成全范围。
+
+    :param registry: 宿主的资源能力注册表
+    :param media_type: 本次订阅媒体类型
+    :param sources: 将要写入的来源顺序
+    :param bound_key: 同一目标已核实的指定来源
+    :param existing: 同一订阅原有的来源顺序
+    :raises ValueError: 包含未经授权的来源或移除了绑定项
+    """
+    keys = validate_source_keys(sources)
+    if bound_key is not None and bound_key not in keys:
+        raise ValueError("请先解除本季已指定的来源")
+    if keys == [BUILTIN_BT_SOURCE_ID]:
+        return
+    options = {item["id"]: item for item in subscription_source_options(registry, media_type)}
+    for key in keys:
+        item = options.get(key)
+        if existing and key in existing and item is None:
+            continue
+        if not item or not item["can_bind" if key == bound_key else "can_search"]:
+            raise ValueError("订阅来源暂不可用或需要先指定范围")
+
+
 def _subscribable(
-    source: RegisteredSource, group: ResourceGroup, *, available: bool,
+    source: RegisteredSource, group: ResourceGroup, *, type_id: str, available: bool,
 ) -> bool:
     """
     订阅须有稳定范围、自动交付能力和来源明确授权。
     """
     return bool(
         available and group.visible and group.can_subscribe and group.scope_id
+        and MediaType.TV.value in source.types[type_id].subscription_media_types
         and inspect.iscoroutinefunction(getattr(source.source, "search_group_subscription", None))
     )
 
@@ -354,7 +432,9 @@ def _groups(
         "expand_label": group.expand_label if group.visible and expandable else None,
         "can_batch": group.visible and group.can_batch and available and not request.episodes,
         "scope_id": group.scope_id if group.visible and not request.episodes else None,
-        "can_subscribe": _subscribable(source, group, available=available and not request.episodes),
+        "can_subscribe": _subscribable(
+            source, group, type_id=item.type_id, available=available and not request.episodes,
+        ),
     }) for group in item.groups)
 
 
@@ -520,7 +600,7 @@ async def search_resources(
 
 async def search_subscription_resources(
     media: MediaInfo, *, season: Optional[int], episodes: tuple[int, ...], registry: ResourceRegistry,
-    group: Optional[SubscriptionGroup] = None,
+    source_key: str, group: Optional[SubscriptionGroup] = None,
 ) -> list[Resource]:
     """
     仅向显式支持自动匹配的来源申请订阅需要的电影或缺集，绝不回退到普通手动搜索。
@@ -528,6 +608,7 @@ async def search_subscription_resources(
     :param media: 宿主确认的订阅目标
     :param season: 电视剧季号，电影留空
     :param episodes: 本次允许补齐的具体集号，电影为空
+    :param source_key: 本轮唯一获准查询的来源，必须与指定范围的来源一致
     :param group: 用户核对的单一剧季来源，不存在对应插件实例或分组能力时不回退
     :param registry: 当前订阅链注入的资源注册表
     :return: 具备当前交付能力的候选，仍须由订阅链核实权限和选择唯一版本
@@ -543,23 +624,28 @@ async def search_subscription_resources(
         return []
     if not request or request.media_source != MediaSource.TMDB.value:
         return []
-    if group is not None and media.type != MediaType.TV:
+    if group is not None and (media.type != MediaType.TV or group.source_key != source_key):
         return []
-    items = await _search(registry, request, subscription=True, group=group)
-    return [item for item in items if item.can_download]
+    source = next((s for s in registry.source_snapshot() if s.source_key == source_key), None)
+    if source is None:
+        return []
+    types = _subscription_types(registry, source, media.type.value)
+    if not types or (group is not None and group.type_id not in types):
+        return []
+    items = await _search(registry, request, subscription=True, group=group, selected=source)
+    return [item for item in items if item.can_download and item.type_id in types]
 
 
 async def _search(
     registry: ResourceRegistry, request: SearchRequest, *, subscription: bool, outcomes: Optional[set[str]] = None,
-    group: Optional[SubscriptionGroup] = None,
+    group: Optional[SubscriptionGroup] = None, selected: Optional[RegisteredSource] = None,
 ) -> list[Resource]:
     """
     手动与订阅共用并发上限、注册快照和候选校验，按版本和季集身份去重。
     """
-    sources = registry.source_snapshot()
-    if group is not None:
-        sources = tuple(source for source in sources if source.plugin_id == group.plugin_id
-                        and source.source_id == group.source_id and group.type_id in source.types)
+    sources = (selected,) if selected else registry.source_snapshot()
+    if subscription and selected is None:
+        return []
     if not sources:
         return []
     limit = asyncio.Semaphore(_MAX_ACTIVE_SOURCES)
@@ -656,9 +742,10 @@ async def subscription_anchor(
     member = _member(item, anchor)
     if not member or not member.visible or not member.scope_id:
         raise ValueError("未提供可管理的订阅范围")
-    if bind and not _subscribable(source, member, available=item.type_id in _downloadable_types(
-        owner.pluginmanager.resource_registry, source, request, [item],
-    )):
+    if bind and not _subscribable(
+        source, member, type_id=item.type_id,
+        available=item.type_id in _downloadable_types(owner.pluginmanager.resource_registry, source, request, [item]),
+    ):
         raise ValueError("来源不支持订阅")
     return SubscriptionGroup(
         plugin_id=source.plugin_id, source_id=item.source_id, type_id=item.type_id,

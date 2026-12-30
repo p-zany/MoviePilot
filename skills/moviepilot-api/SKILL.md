@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 94
+version: 95
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -635,6 +635,9 @@ token exchange downloads retain their existing credential rules.
 ## Subscription Identity And Workflow Recovery
 
 - Preserve media type, source, media ID, season, episode group, and music entity type when finding or creating a subscription. Movies and TV series with the same numeric ID are distinct targets. Keep the episode group in source-based lookup.
+- Resource source selection and priority are Web-only. Omit `resource_sources` and
+  `resource_scope` from Agent updates, including changes to movie and TV defaults.
+  The ordered source keys belong to the subscription and are independent of site filters.
 - Concurrent creation for the same user and identity returns the existing subscription ID. An update to an existing target identity cancels that update; reread both subscriptions before deciding the next step.
 - Changing the work, season, episode group, or music entity resets the previous target's download and upgrade progress. Missing episodes restart from the new total; clearing the episode group also changes the target.
 - Servarr duplicate series additions return the real existing subscription ID. If a cancelled search loses its executor, lease expiry settles the cancellation and permits a new search.

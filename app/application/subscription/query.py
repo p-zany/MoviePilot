@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -76,6 +76,8 @@ class SubscriptionQueryService:
         payload = record.to_dict()
         payload["completed_tracks"] = compute_subscribe_completed_tracks(record)
         payload.pop("downloaded_tracks", None)
+        # 仅在本人已认证的订阅详情中投影可编辑来源，列表和历史不承载授权。
+        payload.pop("resource_sources", None)
         owner = payload.pop("owner_identity", None)
         view = SubscribeView.model_validate(payload)
         view._owner_identity = owner if isinstance(owner, str) else None
@@ -156,14 +158,28 @@ class SubscriptionQueryService:
             return await self._async_repository.async_count(owner_identity=owner_identity)
         return await self._async_repository.async_count(username=username)
 
-    async def get_public(self, subscribe_id: int) -> Optional[SubscribeView]:
+    async def get_public(
+        self,
+        subscribe_id: int,
+        *,
+        enrich: Callable[[SubscriptionSnapshot, SubscribeView], None] | None = None,
+    ) -> Optional[SubscribeView]:
         """
         按 ID 读取订阅 DTO。
+
+        :param subscribe_id: 活动订阅编号
+        :param enrich: 在同一快照上填充按当前权限可见的只读详情
+        :return: 订阅视图，不存在时返回空值
         """
         if self._async_repository is None:
             raise RuntimeError("异步订阅查询端口未注册")
         record = await self._async_repository.async_get(subscribe_id)
-        return self._to_public_view(record) if record else None
+        if not record:
+            return None
+        view = self._to_public_view(record)
+        if enrich:
+            enrich(record, view)
+        return view
 
     async def list_by_media_identity(
         self,

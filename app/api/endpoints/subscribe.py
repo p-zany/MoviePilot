@@ -4,7 +4,7 @@
 
 from datetime import date
 from functools import partial
-from typing import Annotated, Any, List, Optional, TypedDict
+from typing import Annotated, Any, List, Literal, Optional, TypedDict
 
 import cn2an
 from fastapi import Depends, Header, HTTPException, Query, Request, Response, Security
@@ -27,6 +27,13 @@ from app.api.dependencies.auth import (
     get_current_active_user,
     get_current_active_user_async,
     get_current_web_superuser_async,
+)
+from app.api.dependencies.sources import (
+    can_select_sources,
+    check_created_sources,
+    check_updated_sources,
+    get_subscription_bearer,
+    project_resource_scope,
 )
 from app.api.dependencies.subscription import (
     get_delete_subscribe_command,
@@ -67,6 +74,7 @@ from app.application.subscription.contract import (
     SubscriptionIdentity,
     SubscriptionIdentityConflictError,
     SubscriptionQueryPort,
+    SubscriptionSourceConflictError,
 )
 from app.application.subscription.delete import (
     DeleteSubscribeCommand,
@@ -86,6 +94,7 @@ from app.application.subscription.ownership import (
 )
 from app.application.subscription.query import SubscriptionQueryService
 from app.application.subscription.status import SubscriptionExecutionStatusService
+from app.chain.search.resources import subscription_source_options
 from app.chain.subscribe.calendar import SubscribeCalendarChain
 from app.chain.subscribe.facade import SubscribeChain
 from app.chain.subscribe.resources import manage_resource_group
@@ -108,6 +117,7 @@ from app.schemas.subscribe import SubscribeShare as _SchemaSubscribeShare
 from app.schemas.subscribe import SubscribeShareStatistics as _SchemaSubscribeShareStatistics
 from app.schemas.subscribe import SubscriptionExecutionStatus as _SchemaSubscriptionExecutionStatus
 from app.schemas.subscribe import SubscriptionOwnershipConfirmation as _SchemaSubscriptionOwnershipConfirmation
+from app.schemas.subscribe import SubscriptionSourceOption as _SchemaSubscriptionSourceOption
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import (
     MUSIC_ENTITY_ALBUM,
@@ -327,6 +337,29 @@ async def list_subscribes(
     return await _attach_execution_status(subscribes, status_service)
 
 
+@router.get("/resource/sources", summary="查询可用订阅来源", response_model=list[_SchemaSubscriptionSourceOption])
+async def subscription_sources(
+    media_type: Annotated[Literal["电影", "电视剧"], Query(description="订阅媒体类型")],
+    current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> list[_SchemaSubscriptionSourceOption]:
+    """
+    根据当前能力提供可选来源，不把仅支持分组的来源当作普通订阅选项。
+
+    :param media_type: 电影或电视剧
+    :param current_user: 宿主核实的网页管理员
+    :param page: 可选页码，响应层按统一列表规则分页
+    :param count: 可选每页数量，省略两个分页参数时返回全部来源
+    :return: 内置站点及当前媒体可用的扩展来源
+    """
+    if getattr(current_user, "account_type", None) != "local":
+        raise HTTPException(status_code=403, detail="请使用本地管理员账号登录后选择来源")
+    del page, count  # ResponseAPIRoute 对内存列表统一分页并记录总数。
+    options = subscription_source_options(SubscribeChain().pluginmanager.resource_registry, media_type)
+    return [_SchemaSubscriptionSourceOption.model_validate(item) for item in options]
+
+
 @router.post(
     "/resource/group",
     summary="查询或选择剧季订阅的在线分组",
@@ -337,11 +370,11 @@ async def subscribe_resource_group(
     current_user: ApiPrincipal = Depends(get_current_web_superuser_async),
 ) -> Any:
     """
-    仅限本人网页管理员。绑定会创建或复用本人的普通剧季订阅，解除保留订阅并恢复来源原有自动规则。
+    仅限本人网页管理员。绑定会创建或复用本人的普通剧季订阅，解除保留订阅并移除对应来源，至少保留一个授权来源。
 
     :param anchor: 本人最近整季搜索中的可见分组锚点及操作，绑定或切换前由用户明确确认
     :param current_user: 宿主核实的本地管理员
-    :return: 仅公开本人订阅编号和当前分组信息；无订阅时返回空对象
+    :return: 本人订阅编号、来源顺序、已绑定分组摘要和本次卡片的来源键
     """
     if getattr(current_user, "account_type", None) != "local":
         raise HTTPException(status_code=403, detail="请使用管理员账号登录后提交资源")
@@ -357,6 +390,28 @@ async def subscribe_resource_group(
     return _SchemaResponse(success=True, data=result)
 
 
+def _apply_subscribe_identity(subscribe_in: _SchemaSubscribe, payload: dict[str, Any]) -> bool:
+    """
+    显式媒体身份必须成对有效或成对清空。旧表单省略时保留原身份。
+
+    :param subscribe_in: 已校验的新增或编辑请求
+    :param payload: 裁剪后的公共写入字段
+    :return: 请求包含的媒体身份是否有效
+    """
+    if not {"media_source", "media_id"}.intersection(subscribe_in.model_fields_set):
+        return True
+    if subscribe_in.media_source is None and subscribe_in.media_id is None:
+        payload.update(media_source=None, media_id=None)
+        return True
+    source, media_id = resolve_media_identity(
+        media_source=subscribe_in.media_source, media_id=subscribe_in.media_id,
+    )
+    if not source or not media_id:
+        return False
+    payload.update(media_source=source, media_id=media_id)
+    return True
+
+
 @router.post(
     "/",
     summary="新增订阅",
@@ -366,6 +421,7 @@ async def create_subscribe(
     *,
     subscribe_in: _SchemaSubscribe,
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     新增订阅
@@ -393,27 +449,15 @@ async def create_subscribe(
     # 空标题由订阅识别链按显式媒体身份补全，但调用契约始终使用字符串。
     title = subscribe_in.name or ""
     subscribe_dict = subscribe_in.to_public_write_payload()
+    try:
+        check_created_sources(subscribe_dict, mtype, current_user, bearer)
+    except ValueError as error:
+        return _SchemaResponse(success=False, message=str(error))
     # 省略周期时由最终识别出的媒体类型决定默认规则。显式 null 仍表示跟随系统。
     if "search_interval" not in subscribe_in.model_fields_set:
         subscribe_dict.pop("search_interval", None)
-    identity_fields = {"media_source", "media_id"}.intersection(subscribe_in.model_fields_set)
-    if identity_fields:
-        media_source, media_id = resolve_media_identity(
-            media_source=subscribe_in.media_source,
-            media_id=subscribe_in.media_id,
-        )
-        if media_source and media_id:
-            subscribe_dict["media_source"] = media_source
-            subscribe_dict["media_id"] = media_id
-        elif subscribe_in.media_source is None and subscribe_in.media_id is None:
-            # 完整空对表示订阅暂无可用身份，与只提交其中一个字段语义不同。
-            subscribe_dict["media_source"] = None
-            subscribe_dict["media_id"] = None
-        else:
-            return _SchemaResponse(
-                success=False,
-                message="新增订阅时必须同时提供有效的 media_source 和 media_id",
-            )
+    if not _apply_subscribe_identity(subscribe_in, subscribe_dict):
+        return _SchemaResponse(success=False, message="新增订阅时必须同时提供有效的 media_source 和 media_id")
     subscribe_dict["username"] = current_user.name
     identity = getattr(current_user, "notification_identity", None)
     if identity:
@@ -490,6 +534,7 @@ async def update_subscribe(
     subscribe_in: _SchemaSubscribe,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> Any:
     """
     更新订阅信息
@@ -508,31 +553,15 @@ async def update_subscribe(
     subscribe_dict = subscribe_in.to_public_write_payload(exclude_unset=True)
     if core_error := _sanitize_subscribe_core_fields(subscribe_dict, subscribe):
         return _SchemaResponse(success=False, message=core_error)
-    identity_fields = {"media_source", "media_id"}.intersection(subscribe_in.model_fields_set)
-    if identity_fields:
-        media_source, media_id = resolve_media_identity(
-            media_source=subscribe_in.media_source,
-            media_id=subscribe_in.media_id,
-        )
-        if media_source and media_id:
-            subscribe_dict["media_source"] = media_source
-            subscribe_dict["media_id"] = media_id
-        elif subscribe_in.media_source is None and subscribe_in.media_id is None:
-            # 只有两个身份键都显式为空时才清空；全部省略则保留存量身份。
-            subscribe_dict["media_source"] = None
-            subscribe_dict["media_id"] = None
-        else:
-            return _SchemaResponse(
-                success=False,
-                message="更新媒体身份时必须同时提供有效的 media_source 和 media_id",
-            )
+    if not _apply_subscribe_identity(subscribe_in, subscribe_dict):
+        return _SchemaResponse(success=False, message="更新媒体身份时必须同时提供有效的 media_source 和 media_id")
     subscribe_dict["username"] = subscribe.username
     if getattr(subscribe, "type", None) == MediaType.MUSIC.value:
         # 音乐实体与曲目总数来自识别链，编辑接口不得把专辑改成单曲而提前完成订阅。
         subscribe_dict["type"] = subscribe.type
         subscribe_dict["music_type"] = subscribe.music_type
         subscribe_dict["total_tracks"] = subscribe.total_tracks if subscribe.music_type == MUSIC_ENTITY_ALBUM else None
-        if identity_fields and subscribe.music_type == MUSIC_ENTITY_ALBUM:
+        if "media_id" in subscribe_dict and subscribe.music_type == MUSIC_ENTITY_ALBUM:
             old_identity = resolve_media_identity(media=subscribe)
             new_identity = resolve_media_identity(
                 media_source=subscribe_dict.get("media_source"),
@@ -541,6 +570,10 @@ async def update_subscribe(
             if old_identity != new_identity:
                 # 媒体身份变化后，旧专辑的音轨事实不能迁移到新专辑。
                 subscribe_dict["downloaded_tracks"] = []
+    try:
+        check_updated_sources(subscribe_dict, subscribe, current_user, bearer)
+    except ValueError as error:
+        return _SchemaResponse(success=False, message=str(error))
     total_episode_updated = "total_episode" in subscribe_in.model_fields_set
     if (
         total_episode_updated
@@ -562,6 +595,8 @@ async def update_subscribe(
             actor,
             existing=subscribe,
         )
+    except SubscriptionSourceConflictError as error:
+        return _SchemaResponse(success=False, message=str(error))
     except SubscriptionIdentityConflictError:
         return _SchemaResponse(success=False, message="目标媒体身份已有订阅，当前修改已取消")
     except ValueError as error:
@@ -1006,6 +1041,7 @@ async def subscribe_share_delete(
 async def subscribe_fork(
     sub: _SchemaSubscribeShare,
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> Any:
     """
     复用订阅
@@ -1015,7 +1051,9 @@ async def subscribe_fork(
     for key in list(sub_dict.keys()):
         if not hasattr(_SchemaSubscribe(), key):
             sub_dict.pop(key)
-    result = await create_subscribe(subscribe_in=_SchemaSubscribe(**sub_dict), current_user=current_user)
+    result = await create_subscribe(
+        subscribe_in=_SchemaSubscribe(**sub_dict), current_user=current_user, bearer=bearer,
+    )
     if result.success and sub.id is not None:
         await MoviePilotServerHelper.async_sub_fork(share_id=sub.id)
     return result
@@ -1180,13 +1218,17 @@ async def read_subscribe(
     subscribe_id: int,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    bearer: Annotated[str | None, Depends(get_subscription_bearer)] = None,
 ) -> Any:
     """
     根据订阅编号查询订阅信息
     """
     if not subscribe_id:
         return _SchemaSubscribe()
-    subscribe = await query.get_public(subscribe_id)
+    if can_select_sources(current_user, bearer):
+        subscribe = await query.get_public(subscribe_id, enrich=partial(project_resource_scope, current_user))
+    else:
+        subscribe = await query.get_public(subscribe_id)
     return subscribe if subscribe and can_access_subscribe(subscribe, current_user) else _SchemaSubscribe()
 
 

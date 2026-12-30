@@ -18,8 +18,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "94"
-DATABASE_OPERATION_SKILL_VERSION = "24"
+MOVIEPILOT_API_SKILL_VERSION = "95"
+DATABASE_OPERATION_SKILL_VERSION = "25"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -196,7 +196,8 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
     "subscribe": (
         "Stores active movie, TV, or music subscriptions, filters, progress, and download targets.",
         "Inspecting state, missing episodes/tracks, quality rules, site scope, and match progress.",
-        "Create, update, search, or delete through the subscription API to preserve state-machine consistency.",
+        "Create, update, search, or delete through the subscription API. "
+        "Only the owner can authorize resource sources and group bindings in the web interface.",
     ),
     "subscribehistory": (
         "Stores snapshots of completed or archived subscriptions and their final filter state.",

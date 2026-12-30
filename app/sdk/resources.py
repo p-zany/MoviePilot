@@ -1,5 +1,5 @@
 """
-资源扩展第二版公共契约，供插件声明资源类型、搜索源和获取方式。
+资源扩展第三版公共契约，供插件声明资源类型、搜索源和获取方式。
 """
 
 from app.chain.search.season import load_resource_season
