@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11900,
-  "edge_sha256": "636dfd4c7b8071a0f9aa97cc404137b9b184291c9149db2e9345c3427d9063e9",
+  "edge_count": 11912,
+  "edge_sha256": "ab427167701eb06aedd73bdf4350dad028cdc31b8f4aac85548215238b08e28e",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6715,6 +6715,17 @@
     "app.chain.subscribe.notify -> app.schemas.common",
     "app.chain.subscribe.notify -> app.schemas.message",
     "app.chain.subscribe.notify -> app.schemas.types",
+    "app.chain.subscribe.online -> app.application",
+    "app.chain.subscribe.online -> app.application.subscription",
+    "app.chain.subscribe.online -> app.application.subscription.contract",
+    "app.chain.subscribe.online -> app.application.subscription.execution",
+    "app.chain.subscribe.online -> app.application.subscription.refresh",
+    "app.chain.subscribe.online -> app.chain",
+    "app.chain.subscribe.online -> app.chain.subscribe",
+    "app.chain.subscribe.online -> app.chain.subscribe.contract",
+    "app.chain.subscribe.online -> app.chain.subscribe.resources",
+    "app.chain.subscribe.online -> app.runtime",
+    "app.chain.subscribe.online -> app.runtime.log",
     "app.chain.subscribe.policy -> app.application",
     "app.chain.subscribe.policy -> app.application.download",
     "app.chain.subscribe.policy -> app.application.download.admission",
@@ -6890,6 +6901,7 @@
     "app.chain.subscribe.search -> app.chain.subscribe",
     "app.chain.subscribe.search -> app.chain.subscribe.contract",
     "app.chain.subscribe.search -> app.chain.subscribe.metadata",
+    "app.chain.subscribe.search -> app.chain.subscribe.online",
     "app.chain.subscribe.search -> app.chain.subscribe.resources",
     "app.chain.subscribe.search -> app.chain.subscribe.searchtask",
     "app.chain.subscribe.search -> app.domain",
@@ -12872,7 +12884,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1304,
+  "module_count": 1305,
   "modules": [
     "app",
     "app.adapters",
@@ -13471,6 +13483,7 @@
     "app.chain.subscribe.metadata",
     "app.chain.subscribe.music",
     "app.chain.subscribe.notify",
+    "app.chain.subscribe.online",
     "app.chain.subscribe.policy",
     "app.chain.subscribe.poll",
     "app.chain.subscribe.query",

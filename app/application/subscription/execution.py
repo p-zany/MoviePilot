@@ -115,6 +115,8 @@ class SubscriptionExecutionContext:
     :param refresh_sites: 本轮需要更新进度的站点摘要
     :param refresh_candidates: 刷新站点进度时累计的候选资源数
     :param result_message: 本轮正常结束的补充说明，例如候选下载冷却原因及最早重试时间
+    :param refresh_sources: 在线轮询中已经到期的来源键；其他入口为 None，按原订阅范围执行
+    :param refresh_attempts: 已实际请求的在线来源及是否成功；成功但没有候选也记作 True
     """
 
     lease: SubscriptionExecutionLease
@@ -132,6 +134,8 @@ class SubscriptionExecutionContext:
     refresh_sites: tuple[dict[str, object], ...] = ()
     refresh_candidates: int = 0
     result_message: Optional[str] = None
+    refresh_sources: Optional[frozenset[str]] = None
+    refresh_attempts: dict[str, bool] = field(default_factory=dict)
 
     def is_cancel_requested(self) -> bool:
         """
@@ -393,6 +397,7 @@ class SubscriptionSearchRepository(Protocol):
         lease_token: str,
         state: str,
         error: Optional[str] = None,
+        executed_source: Optional[str] = None,
     ) -> bool:
         """
         以租约令牌收口任务，并推进所属批次聚合状态（含 skipped）。
@@ -401,7 +406,8 @@ class SubscriptionSearchRepository(Protocol):
         :param lease_token: 认领时取得的租约令牌，防止旧执行者覆盖新状态
         :param state: 拟写入的终止状态，例如 completed、failed、cancelled 或 skipped
         :param error: 可展示的失败摘要；无错误时为 None
-        :return: 任务仍归该租约且成功收口时返回 True，否则返回 False
+        :param executed_source: 认领时的执行入口，防止在线轮询误结算后来合并的完整搜索
+        :return: 任务仍归该租约且成功收口或重新排队时返回 True，否则返回 False
         """
         ...
 

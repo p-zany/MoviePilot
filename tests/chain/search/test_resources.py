@@ -561,6 +561,71 @@ async def test_subscription_dispatch_belongs_to_one_owner_and_one_media_type() -
     source.search_subscription.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("declared", "expected"), [
+    (15, 15), (10080, 10080), (14, None), (10081, None), (True, None), (30.0, None), ("30", None), (None, None),
+])
+def test_subscription_refresh_uses_only_valid_integer_minutes(declared, expected) -> None:
+    """
+    仅在允许的分钟范围内接纳同步整数声明，不转换、不截断，也不触发资源查询。
+    """
+    source = _source("first")
+    source.search_subscription = AsyncMock()
+    source.subscription_refresh_minutes = Mock(return_value=declared)
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    entry, = registry.source_snapshot()
+    assert resources.subscription_refresh_minutes(registry, entry, MediaType.MOVIE.value, None) == expected
+    source.subscription_refresh_minutes.assert_called_once_with(None)
+    source.search_subscription.assert_not_awaited()
+
+
+def test_subscription_refresh_rechecks_source_and_delivery() -> None:
+    """
+    不能单独交付、异步声明、未启用或重载期间的来源均不参与独立刷新。
+    """
+    source = _source("first")
+    source.search_subscription = AsyncMock()
+    source.subscription_refresh_minutes = Mock(return_value=30)
+    registry = _registry(source)
+    entry, = registry.source_snapshot()
+    assert resources.subscription_refresh_minutes(registry, entry, MediaType.TV.value, None) is None
+    source.subscription_refresh_minutes.assert_not_called()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    entry, = registry.source_snapshot()
+    source.subscription_refresh_minutes = AsyncMock(return_value=30)
+    assert resources.subscription_refresh_minutes(registry, entry, MediaType.TV.value, None) is None
+    source.subscription_refresh_minutes.assert_not_called()
+    source.subscription_refresh_minutes = lambda _scope: registry.remove("Demo") or 30
+    assert resources.subscription_refresh_minutes(registry, entry, MediaType.TV.value, None) is None
+    assert not registry.has_sources()
+
+
+@pytest.mark.asyncio
+async def test_subscription_refresh_distinguishes_skipped_empty_and_failed_queries() -> None:
+    """
+    仅独立周期要求周期声明。检索失败用于退避，正常空结果照常计时，能力缺失不构成查询。
+    """
+    source = _source("first")
+    registry = ResourceRegistry()
+    registry.replace("Demo", ResourceCapabilities(types=(_VIDEO,), sources=(source,), providers=(_provider(),)))
+    query = {"source_key": "Demo/first", "registry": registry, "season": None, "episodes": ()}
+    outcomes = set()
+    assert not await resources.search_subscription_resources(_movie(), **query, outcomes=outcomes)
+    assert not outcomes
+    source.search_subscription = AsyncMock(return_value=[])
+    assert not await resources.search_subscription_resources(_movie(), **query, outcomes=outcomes, refresh=True)
+    assert not outcomes
+    source.search_subscription.assert_not_awaited()
+    assert not await resources.search_subscription_resources(_movie(), **query, outcomes=outcomes)
+    assert outcomes == {"success"}
+    source.subscription_refresh_minutes = lambda _scope: 30
+    for error, category in ((TimeoutError(), "timeout"), (ValueError(), "error")):
+        outcomes.clear()
+        source.search_subscription.side_effect = error
+        assert not await resources.search_subscription_resources(_movie(), **query, outcomes=outcomes, refresh=True)
+        assert outcomes == {category}
+
+
 @pytest.mark.asyncio
 async def test_subscription_only_uses_opted_in_source_and_known_provider() -> None:
     """

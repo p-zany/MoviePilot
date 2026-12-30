@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Collection, Literal, Mapping, Optional
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ _SEARCH_SOURCE_NAMES = {
     "targeted": "指定订阅搜索",
     "new": "新订阅自动搜索",
     "fallback": "订阅定时检查",
+    "online": "在线来源刷新",
     "resume": "等待中的订阅搜索",
     "inline": "订阅搜索",
 }
@@ -132,30 +134,28 @@ def finish_returned_search_task(
     """
     按 TTL、停机和取消边界收口正常返回的搜索任务。
     """
+    finish = partial(
+        queue.finish_task, task_id=task_id, lease_token=lease_token,
+        executed_source=getattr(execution_context, "source", None),
+    )
     download_started = execution_context.download_started and (
         not execution_context.incremental_search or execution_context.scan_finished
     )
     if execution_context.is_expired() and not (system_stopped or cancel_requested):
         if download_started:
-            queue.finish_task(
-                task_id=task_id,
-                lease_token=lease_token,
+            finish(
                 state="completed",
                 error="下载已经提交，虽然搜索用时较长，结果仍然有效",
             )
             return subscription_id, "completed", "ttl_timeout"
-        queue.finish_task(
-            task_id=task_id,
-            lease_token=lease_token,
+        finish(
             state="failed",
             error="这次搜索用时过长，已停止，可稍后重试",
         )
         return None, "failed", "ttl_timeout"
     if system_stopped:
         if download_started:
-            queue.finish_task(
-                task_id=task_id,
-                lease_token=lease_token,
+            finish(
                 state="completed",
                 error="下载已经提交，系统停止后仍保留这次结果",
             )
@@ -164,17 +164,14 @@ def finish_returned_search_task(
         return None, "requeued", "system_stop"
     if cancel_requested:
         if download_started:
-            queue.finish_task(
-                task_id=task_id,
-                lease_token=lease_token,
+            finish(
                 state="completed",
                 error="下载已经提交，无法撤回，已保留这次结果",
             )
             return subscription_id, "completed", "cancelled"
         queue.release_task(task_id=task_id, lease_token=lease_token, cancelled=True)
         return None, "cancelled", "cancelled"
-    queue.finish_task(task_id=task_id, lease_token=lease_token, state="completed",
-                      error=execution_context.result_message)
+    finish(state="completed", error=execution_context.result_message)
     return subscription_id, "completed", None
 
 

@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 # 含排队在内的单轮等待上限，避免慢源让整页结果一直不能交付。
 _SOURCE_TIMEOUT_SECONDS = 20.0
 _MAX_ACTIVE_SOURCES = 4
+# 独立订阅刷新以分钟计，拒绝越界声明，防止错误配置造成高频查询。
+_MIN_REFRESH_MINUTES = 15
+_MAX_REFRESH_MINUTES = 7 * 24 * 60
 # 单次补查只取前一百条。核对未知集号时，每个来源至多查询四季的分集资料。
 _MAX_EXPANSION_ITEMS = 100
 _MAX_CHOICE_SEASONS = 4
@@ -333,12 +336,20 @@ def _member(item: Resource, anchor: "SearchGroupRequest") -> Optional[ResourceGr
 
 
 def _subscription_types(
-    registry: ResourceRegistry, source: RegisteredSource, media_type: str,
+    registry: ResourceRegistry, source: RegisteredSource, media_type: str, *, method: Optional[str] = None,
 ) -> set[str]:
     """
     只向有对应媒体声明和可用交付方的来源发送订阅查询。单个插件不可用不影响其余来源。
+
+    :param registry: 当前宿主的资源注册表
+    :param source: 当前来源的注册快照
+    :param media_type: 订阅的媒体类型
+    :param method: 实际查询时要求的异步方法，列举选项时只检查类型
+    :return: 可用于此订阅的资源类型标识
     """
     try:
+        if method and not inspect.iscoroutinefunction(getattr(source.source, method, None)):
+            return set()
         return {
             key for key, item in source.types.items()
             if media_type in item.subscription_media_types and registry.staged_provider(source, key) is not None
@@ -346,6 +357,69 @@ def _subscription_types(
     except Exception:  # noqa: BLE001
         logger.debug(f"来源 {source.source_id} 的订阅交付方不可用")
         return set()
+
+
+def _subscription_query_types(
+    registry: ResourceRegistry, source: RegisteredSource, media_type: str, group: Optional[SubscriptionGroup],
+) -> set[str]:
+    """
+    计划刷新和实际执行共用能力校验。已绑定范围的来源不可退回到全范围查询。
+
+    :param registry: 当前宿主的资源注册表
+    :param source: 获准查询的来源快照
+    :param media_type: 订阅的媒体类型
+    :param group: 此来源的长期范围，普通查询留空
+    :return: 可在此范围内自动交付的类型
+    """
+    if group is None:
+        return _subscription_types(registry, source, media_type, method="search_subscription")
+    if media_type != MediaType.TV.value or group.source_key != source.source_key:
+        return set()
+    types = _subscription_types(registry, source, media_type, method="search_group_subscription")
+    return types & {group.type_id}
+
+
+def subscription_refresh_minutes(
+    registry: ResourceRegistry, source: RegisteredSource, media_type: str, group: Optional[SubscriptionGroup],
+) -> Optional[int]:
+    """
+    在注册锁外读取来源当前的同步周期声明。未声明或重载中的来源不安排独立刷新。
+
+    :param registry: 当前宿主的资源注册表
+    :param source: 获准查询的来源快照
+    :param media_type: 订阅的媒体类型
+    :param group: 仅传此来源自己的范围，普通订阅留空
+    :return: 有效的刷新分钟数，无法安排时返回 None
+    """
+    if not _subscription_query_types(registry, source, media_type, group):
+        return None
+    return _refresh_minutes(registry, source, group)
+
+
+def _refresh_minutes(
+    registry: ResourceRegistry, source: RegisteredSource, group: Optional[SubscriptionGroup],
+) -> Optional[int]:
+    """
+    调用来源的可选周期方法，异常只记录类别，避免泄露插件配置或范围。
+
+    :param registry: 当前宿主的资源注册表
+    :param source: 已核实订阅能力的注册快照
+    :param group: 当前来源的授权范围
+    :return: 来源启用的合法周期，其他情况返回 None
+    """
+    try:
+        with bind_plugin_instance(source.plugin_id):
+            method = getattr(source.source, "subscription_refresh_minutes", None)
+            if not callable(method) or inspect.iscoroutinefunction(method) or not registry.is_current(source):
+                return None
+            minutes = method(group.scope_id if group else None)
+            if inspect.iscoroutine(minutes):
+                minutes.close()
+            if type(minutes) is int and _MIN_REFRESH_MINUTES <= minutes <= _MAX_REFRESH_MINUTES:
+                return minutes if registry.is_current(source) else None
+    except Exception as error:
+        logger.debug(f"来源 {source.source_id} 的订阅刷新声明不可用（{type(error).__name__}）")
+    return None
 
 
 def subscription_source_options(
@@ -600,7 +674,8 @@ async def search_resources(
 
 async def search_subscription_resources(
     media: MediaInfo, *, season: Optional[int], episodes: tuple[int, ...], registry: ResourceRegistry,
-    source_key: str, group: Optional[SubscriptionGroup] = None,
+    source_key: str, group: Optional[SubscriptionGroup] = None, outcomes: Optional[set[str]] = None,
+    refresh: bool = False,
 ) -> list[Resource]:
     """
     仅向显式支持自动匹配的来源申请订阅需要的电影或缺集，绝不回退到普通手动搜索。
@@ -611,6 +686,8 @@ async def search_subscription_resources(
     :param source_key: 本轮唯一获准查询的来源，必须与指定范围的来源一致
     :param group: 用户核对的单一剧季来源，不存在对应插件实例或分组能力时不回退
     :param registry: 当前订阅链注入的资源注册表
+    :param outcomes: 本轮唯一来源的实际查询结果，未发起查询时保持为空
+    :param refresh: 独立周期任务还需复核来源当前仍启用该范围的刷新
     :return: 具备当前交付能力的候选，仍须由订阅链核实权限和选择唯一版本
     """
     if media.type == MediaType.TV:
@@ -624,15 +701,13 @@ async def search_subscription_resources(
         return []
     if not request or request.media_source != MediaSource.TMDB.value:
         return []
-    if group is not None and (media.type != MediaType.TV or group.source_key != source_key):
-        return []
     source = next((s for s in registry.source_snapshot() if s.source_key == source_key), None)
     if source is None:
         return []
-    types = _subscription_types(registry, source, media.type.value)
-    if not types or (group is not None and group.type_id not in types):
+    types = _subscription_query_types(registry, source, media.type.value, group)
+    if not types or (refresh and _refresh_minutes(registry, source, group) is None):
         return []
-    items = await _search(registry, request, subscription=True, group=group, selected=source)
+    items = await _search(registry, request, subscription=True, group=group, selected=source, outcomes=outcomes)
     return [item for item in items if item.can_download and item.type_id in types]
 
 

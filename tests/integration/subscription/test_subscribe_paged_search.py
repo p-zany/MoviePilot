@@ -22,6 +22,7 @@ from app.application.history import get_download_owner
 from app.application.site.observation import report_site_search_outcome, report_site_search_page
 from app.application.subscription.activity import SubscriptionActivityRun
 from app.application.subscription.contract import SUBSCRIPTION_CREATED, SubscriptionSnapshot, build_subscribe_meta
+from app.application.subscription.execution import SubscriptionExecutionContext
 from app.application.subscription.priority import (
     build_full_pack_first_no_exists,
     should_prefer_full_pack_for_initial_download,
@@ -1058,7 +1059,7 @@ def resource_search(subscription, monkeypatch):
     return scope
 
 
-async def _run_resource_search(scope):
+async def _run_resource_search(scope, execution=None):
     """
     在原同步订阅流程执行一轮，并恢复当前测试前的主循环登记。
     """
@@ -1068,7 +1069,7 @@ async def _run_resource_search(scope):
         target = SubscriptionSearchTarget(item, build_subscribe_meta(item), scope.media, _missing(scope, item), "tmdb:1")
         await asyncio.to_thread(
             _process_paged_subscription, scope.chain, item, scope.search, target, SystemConfigKey.SubscribeFilterRuleGroups,
-            None,
+            execution,
         )
     finally:
         main_loop_registry.release(owner)
@@ -1336,6 +1337,49 @@ async def test_subscription_reads_legacy_group_until_explicit_unbind(subscriptio
     assert scope.lookup.await_args.kwargs["group"].scope_id == "voice-one"
     assert (await scope.apply("unbind")).resource_sources == ["builtin.bt"]
     assert (await scope.apply("inspect")).source_key is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "due"), [
+    ("online", None), ("online", frozenset()),
+    ("online", frozenset({"builtin.bt", "Demo/later", "Demo/online", "Demo/off"})),
+    ("manual", None), ("new", None),
+])
+async def test_subscription_records_only_queried_sources_in_saved_order(resource_search, monkeypatch, source, due):
+    """
+    周期任务只查到期的在线来源。新建和手动仍搜全部已选来源，三种入口均仅记录实际查询的结果。
+    """
+    scope = resource_search
+    scope.current["value"] = replace(
+        scope.current["value"], state="N" if source == "new" else "R",
+        resource_sources=["Demo/early", "builtin.bt", "Demo/online", "Demo/later"],
+    )
+    sites = Mock(return_value=SimpleNamespace(
+        ended=True, collection=SimpleNamespace(remaining={"1:1", "1:2"}, deferred=set()), cooldown_text=lambda: None,
+    ))
+    monkeypatch.setattr(subscribe_search, "_run_site_search", sites)
+    execution = SubscriptionExecutionContext(
+        lease=Mock(), admission=SimpleNamespace(is_expired=lambda _lease: False), source=source, refresh_sources=due,
+    )
+
+    async def lookup(*_args, **kwargs):
+        """
+        单个来源失败，其他来源成功但无结果。
+        """
+        kwargs["outcomes"].add("error" if kwargs["source_key"] == "Demo/online" else "success")
+        return []
+
+    scope.lookup.side_effect = lookup
+    await _run_resource_search(scope, execution)
+    expected = [("Demo/online", False), ("Demo/later", True)]
+    if source == "online":
+        sites.assert_not_called()
+        assert list(execution.refresh_attempts.items()) == (expected if due else [])
+    else:
+        sites.assert_called_once()
+        assert list(execution.refresh_attempts.items()) == [("Demo/early", True), *expected]
+    assert scope.lookup.await_count == len(execution.refresh_attempts)
+    assert all(call.kwargs["refresh"] == (source == "online") for call in scope.lookup.await_args_list)
 
 
 @pytest.mark.asyncio

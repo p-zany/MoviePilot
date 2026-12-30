@@ -129,10 +129,11 @@ class SubscriptionSearchOper(DbOper):
                     ),
                     available_at=case(
                         (
-                            or_(
+                            # 在线轮询不能提前触发已排队的站点补查或新建保护期。
+                            and_(source != "online", or_(
                                 SubscriptionSearchTask.available_at.is_(None),
                                 SubscriptionSearchTask.available_at > available_at,
-                            ),
+                            )),
                             available_at,
                         ),
                         else_=SubscriptionSearchTask.available_at,
@@ -346,6 +347,7 @@ class SubscriptionSearchOper(DbOper):
         lease_token: str,
         state: str,
         error: Optional[str],
+        executed_source: Optional[str] = None,
     ) -> bool:
         """
         以当前租约令牌收口任务，并重新计算批次终态。
@@ -371,6 +373,8 @@ class SubscriptionSearchOper(DbOper):
                 SubscriptionSearchTask.id == task.id,
                 SubscriptionSearchTask.state == "running",
                 SubscriptionSearchTask.lease_token == lease_token,
+                # 在线轮询运行期间合并进来的完整搜索仍需执行，不能被这一轮收口。
+                or_(executed_source != "online", state == "cancelled", SubscriptionSearchTask.source == "online"),
             )
             .values(
                 state=state,
@@ -387,6 +391,9 @@ class SubscriptionSearchOper(DbOper):
             execution_options={"synchronize_session": False},
         )
         if not updated:
+            # 原子收口未命中时重新按令牌认领范围判断，取消请求和租约转移仍优先。
+            if executed_source == "online" and state != "cancelled":
+                return self.release_task(task_id=task_id, lease_token=lease_token, cancelled=False)
             return False
         # 终态任务不会再被续用（同一订阅之后的搜索是新任务），分页检查点随之释放。
         execute_dml(

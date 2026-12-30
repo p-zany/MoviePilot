@@ -438,6 +438,9 @@ class ResourceSource(Protocol):
     known 包含本次同剧季、同来源、同类型的全部候选副本，返回项均须声明目标组。
     可额外实现异步方法 ``search_subscription(request)``，只返回适合自动交付的明确匹配结果。
     支持指定范围的来源可提供 ``search_group_subscription(request, scope_id)``，每条结果须证明范围归属。
+    可选同步方法 ``subscription_refresh_minutes(scope_id: str | None) -> int | None`` 仅读取当前插件配置，
+    不访问网络或执行写操作。指定范围时传入该来源自己的长期标识，普通订阅传 None。
+    返回 15 至 10080 的整数分钟启用独立周期刷新，返回 None、声明无效或发生异常时不安排周期刷新。
     """
 
     @property

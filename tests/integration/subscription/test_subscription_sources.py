@@ -5,7 +5,7 @@
 import importlib
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy as sa
@@ -22,6 +22,7 @@ from app.application.subscription.mutation import SubscriptionActor, Subscriptio
 from app.application.subscription.query import SubscriptionQueryService
 from app.chain.subscribe.create import _source_target_error
 from app.chain.subscribe.facade import SubscribeChain
+from app.chain.subscribe.resources import subscription_refresh_intervals
 from app.db.adapters.outbox import SqlAlchemyAsyncOutboxDispatchStore, SqlAlchemyAsyncOutboxStager
 from app.db.adapters.subscription import SessionSubscriptionRepository
 from app.db.models.subscribe import Subscribe as SubscriptionRow
@@ -223,6 +224,49 @@ def test_default_order_is_frozen_per_creation_and_compatible_with_target(monkeyp
     assert context.options["resource_sources"] == [VIDEO]
     context.options["resource_sources"].append(BT)
     assert _source_target_error(context) is None
+
+
+def test_refresh_intervals_respect_owner_order_and_bound_scope(sources):
+    """
+    只向本人已选、可查询的来源读取周期，绑定标识不传给其他来源。单个异常不影响后续来源。
+    """
+    user = _admin()
+    user.is_active = True
+    sources.user_repository = SimpleNamespace(get_auth_by_name=lambda **_params: SimpleNamespace(user=user))
+    registry = sources.pluginmanager.resource_registry
+    video, groups, manual = (registry.get_source(key) for key in ("video", "groups", "manual"))
+    video.subscription_refresh_minutes = Mock(return_value=120)
+    groups.subscription_refresh_minutes = Mock(return_value=30)
+    manual.subscription_refresh_minutes = Mock(return_value=15)
+    item = SubscriptionSnapshot(
+        id=17, name="剧集", type=TV, state="R", username="alice", owner_identity="owner",
+        media_source=MediaSource.TMDB, media_id="102", season=1, activity_key="key",
+        resource_sources=[BT, "Demo/groups", "Demo/manual", VIDEO],
+        resource_binding={
+            "activity_key": "key",
+            "target": {
+                "subscription_id": 17, "owner_identity": "owner", "media_source": MediaSource.TMDB,
+                "media_id": "102", "media_type": TV, "season": 1,
+            },
+            "group": {
+                "plugin_id": "Demo", "source_id": "groups", "type_id": "demo.video",
+                "title": "分组", "scope_id": "opaque",
+            },
+        },
+    )
+    assert list(subscription_refresh_intervals(sources, item).items()) == [("Demo/groups", 30), (VIDEO, 120)]
+    groups.subscription_refresh_minutes.assert_called_once_with("opaque")
+    video.subscription_refresh_minutes.assert_called_once_with(None)
+    manual.subscription_refresh_minutes.assert_not_called()
+    groups.subscription_refresh_minutes.side_effect = ValueError()
+    assert subscription_refresh_intervals(sources, item) == {VIDEO: 120}
+    assert subscription_refresh_intervals(sources, replace(item, resource_binding={})) == {VIDEO: 120}
+    assert subscription_refresh_intervals(sources, replace(item, resource_sources=[BT, "Demo/groups"])) == {}
+    for changes in ({"state": "P"}, {"activity_key": "changed"}, {"season": 2}, {"resource_sources": [VIDEO]}):
+        assert not subscription_refresh_intervals(sources, replace(item, **changes))
+    user.is_active = False
+    assert not subscription_refresh_intervals(sources, item)
+    assert groups.subscription_refresh_minutes.call_count == video.subscription_refresh_minutes.call_count == 3
 
 
 @pytest.mark.asyncio

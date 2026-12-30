@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.application.subscription.refresh import RefreshPolicy, RefreshSchedule, RefreshSiteState
+from app.application.subscription.refresh import OnlineRefreshSchedule, RefreshPolicy, RefreshSchedule, RefreshSiteState
 
 NOW = datetime(2026, 11, 14, 4, tzinfo=timezone.utc)
 
@@ -191,3 +191,24 @@ def test_invalid_cache_reconstructs_schedule(snapshot) -> None:
     assert schedule.states == {}
     schedule.due([1], NOW)
     assert 1 in schedule.states
+
+
+def test_online_refresh_backoff_is_per_source_and_empty_success_resets_it() -> None:
+    """
+    单个来源失败时独立指数退避，成功空结果重置冷却，修改周期立即按上次真实完成时间生效。
+    """
+    schedule = OnlineRefreshSchedule()
+    intervals = {"fast": 60, "slow": 360}
+    now = 100_000
+    schedule.record("one", {"fast": True, "slow": False}, now)
+    assert not schedule.due("one", intervals, now + 299)
+    assert schedule.due("one", intervals, now + 300) == {"slow"}
+    schedule.record("one", {"slow": False}, now + 300)
+    restored = OnlineRefreshSchedule(schedule.snapshot)
+    assert not restored.due("one", intervals, now + 899)
+    assert restored.due("one", intervals, now + 900) == {"slow"}
+    restored.record("one", {"slow": True}, now + 900)
+    assert not restored.due("one", intervals, now + 1800)
+    assert restored.due("one", intervals, now + 3600) == {"fast"}
+    assert restored.due("one", {"slow": 10}, now + 1800) == {"slow"}
+    assert restored.due("other", intervals, now + 1800) == {"fast", "slow"}

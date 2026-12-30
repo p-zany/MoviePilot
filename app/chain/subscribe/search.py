@@ -471,6 +471,24 @@ class _SubscribeSearchQueueCoordinator(_SubscribeOwnerBase):
     订阅主动搜索入口、队列提交与消费协调组件。
     """
 
+    _next_online_check: float = 0
+
+    def _poll_online(self, queue: SubscriptionSearchRepository) -> None:
+        """
+        持有消费锁时每分钟检查一次在线来源，排程故障不阻断已有持久任务。
+        """
+        now = time.monotonic()
+        if now < self._next_online_check or runtime_stop_state.is_system_stopped:
+            return
+        self._next_online_check = now + 60
+        try:
+            # 与交付流程一样，只在订阅队列运行时加载在线调度。
+            from app.chain.subscribe.online import enqueue_online_refresh
+
+            enqueue_online_refresh(self, queue)
+        except Exception as err:
+            logger.warning(f"在线来源排程暂不可用，将在下一轮重试（{type(err).__name__}）")
+
     def _subscription_query(self) -> SubscriptionQueryService:
         """
         构造绑定订阅 Oper 的查询应用服务。
@@ -840,6 +858,8 @@ class _SubscribeSearchQueueCoordinator(_SubscribeOwnerBase):
         owner = f"subscribe-search:{uuid4().hex}"
         processed: set[int] = set()
         try:
+            if summary.source == "resume":
+                self._poll_online(queue)
             searchchain = SearchChain()
             for index in range(1, limit + 1):
                 if runtime_stop_state.is_system_stopped:
@@ -1135,11 +1155,16 @@ class SubscribeSearchOwner(_SubscribeSearchQueueOwner):
         """
         处理单个订阅，并返回下载后重新读取的状态快照。
         """
+        from app.chain.subscribe.online import track_online_refresh
+
         with subscription_log_scope(subscribe.id, "inline"), subscription_activity_scope(
             getattr(self, "subscription_activity", None), subscribe, "search",
             getattr(execution_context, "source", None) or "automatic",
             getattr(execution_context, "task_id", None),
-        ):
+        ), track_online_refresh(self, subscribe, execution_context) as active:
+            if not active:
+                logger.scoped_info("当前没有需要刷新的在线来源")
+                return subscribe
             logger.scoped_info(f"开始搜索订阅：{subscribe.name}")
             result = self._search_subscription(subscribe, searchchain, execution_context)
             if result is not None:
@@ -1160,8 +1185,8 @@ class SubscribeSearchOwner(_SubscribeSearchQueueOwner):
         if not media_enabled(subscribe.type):
             return subscribe
         _ensure_execution_active(execution_context)
-        # 站点补查属于同一轮搜索，不能反复推迟下一轮健康站点的完整检查。
-        if execution_context is None or not execution_context.resuming_sites:
+        # 站点补查和在线来源轮询都不能推迟下一轮完整订阅搜索。
+        if execution_context is None or (not execution_context.resuming_sites and execution_context.source != "online"):
             subscribe = self._SubscribeChain__apply_subscribe_update(
                 subscribe,
                 {"last_search": datetime.now(timezone.utc).isoformat(timespec="seconds")},

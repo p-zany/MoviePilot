@@ -20,7 +20,11 @@ from app.chain.download import DownloadChain
 from app.chain.download.acquisition import acquire_subscription_resource
 from app.chain.search.execution import MediaSearchPlan
 from app.chain.search.facade import SearchChain
-from app.chain.search.resources import search_subscription_resources, validate_subscription_sources
+from app.chain.search.resources import (
+    search_subscription_resources,
+    subscription_refresh_minutes,
+    validate_subscription_sources,
+)
 from app.chain.search.scan import SearchScan, search_targets
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.chain.subscribe.metadata import SubscriptionSearchTarget
@@ -141,6 +145,42 @@ def source_order(item: SubscriptionSnapshot, group: Optional[SubscriptionGroup])
     if item.resource_sources is not None:
         return validate_source_keys(item.resource_sources)
     return validate_source_keys([BUILTIN_BT_SOURCE_ID, group.source_key]) if group else [BUILTIN_BT_SOURCE_ID]
+
+
+def subscription_refresh_intervals(owner: _SubscribeOwnerBase, item: SubscriptionSnapshot) -> dict[str, int]:
+    """
+    只读取本人已授权在线来源的独立刷新周期，保留保存顺序，不发起资源搜索。
+
+    :param owner: 当前订阅链，提供账号与插件注册表
+    :param item: 首次执行或已生效的订阅快照
+    :return: 来源键到刷新分钟数的映射，授权失效或仅选站点时为空
+    """
+    if (
+        not item.activity_key or not _supported(item) or not resolve_media_identity(media=item)[1]
+        or item.type not in (MediaType.MOVIE.value, MediaType.TV.value)
+        or (item.type == MediaType.MOVIE.value) != (item.season is None)
+        or (item.season is not None and item.season < 0)
+    ):
+        return {}
+    try:
+        group = bound_group(item)
+        order = source_order(item, group)
+    except ValueError:
+        return {}
+    if order == [BUILTIN_BT_SOURCE_ID] or (group and group.source_key not in order) or not _admin(owner, item):
+        return {}
+    registry: ResourceRegistry = owner.pluginmanager.resource_registry
+    sources = {source.source_key: source for source in registry.source_snapshot()}
+    result: dict[str, int] = {}
+    for key in order:
+        source = sources.get(key)
+        if source is None:
+            continue
+        scope = group if group and group.source_key == key else None
+        minutes = subscription_refresh_minutes(registry, source, item.type, scope)
+        if minutes is not None:
+            result[key] = minutes
+    return result
 
 
 def _same_group(left: SubscriptionGroup, right: SubscriptionGroup) -> bool:
@@ -579,10 +619,15 @@ class _ResourceSearch:
         missing = self._missing()
         if not missing:
             return
+        outcomes: set[str] = set()
         candidates = _dispatch(partial(
             search_subscription_resources, media, season=subscribe.season, group=self.scope, source_key=self.source_key,
             episodes=tuple(sorted(missing)) if subscribe.season is not None else (), registry=self.registry,
+            outcomes=outcomes, refresh=getattr(self.execution, "refresh_sources", None) is not None,
         ))
+        attempts = getattr(self.execution, "refresh_attempts", None)
+        if attempts is not None and outcomes:
+            attempts[self.source_key] = "success" in outcomes
         if not candidates:
             return
         activity = current_activity_run()
@@ -616,6 +661,10 @@ def run_subscription_sources(
     except ValueError:
         logger.warning(f"订阅 {item.id} 的来源配置已变化，本轮不再提交")
         return None
+    # 独立周期只允许已到期的在线来源。即使任务上下文丢失范围，也不能扩大为所有来源或触发站点搜索。
+    due = getattr(execution, "refresh_sources", None)
+    if due is not None or getattr(execution, "source", None) == "online":
+        order = [key for key in order if key != BUILTIN_BT_SOURCE_ID and due and key in due]
     initial = search_targets(MediaSearchPlan(mediainfo=target.media, no_exists=target.missing))
     remaining = initial.copy()
     scan = None

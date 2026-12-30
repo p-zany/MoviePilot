@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.adapters.cache.redis import RedisBackend
 from app.application.site.observation import report_site_search_outcome
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.execution import (
@@ -26,11 +27,13 @@ from app.chain.search.facade import SearchChain
 from app.chain.search.provider import SearchProviderOwner
 from app.chain.subscribe import search as subscribe_search
 from app.chain.subscribe.facade import SubscribeChain
+from app.chain.subscribe.online import enqueue_online_refresh
 from app.chain.subscribe.search import _search_task_available_at
 from app.db.adapters.subscriptionsearch import TransactionalSubscriptionSearchRepository
 from app.db.base import Base
 from app.db.models.subscriptionsearch import SubscriptionSearchTask
 from app.modules.indexer import IndexerModule
+from app.runtime.cache import FileCache
 from app.schemas.types import MediaType
 
 
@@ -1237,3 +1240,198 @@ def test_site_budget_ttl_expiry_marks_task_and_batch_failed(tmp_path, monkeypatc
     assert batch.failed_count == 1
     assert batch.cancelled_count == 0
     assert batch.last_error == "这次搜索用时过长，已停止，可稍后重试"
+
+
+def _online_item(sid: int = 1) -> SubscriptionSnapshot:
+    """
+    订阅同时选择站点和两个周期不同的在线来源。
+    """
+    return replace(
+        _subscribe(sid), owner_identity="account", activity_key=f"activity-{sid}",
+        resource_sources=["slow", "site", "fast"], resource_binding={},
+    )
+
+
+def _online_chain(tmp_path, monkeypatch, items):
+    """
+    使用实际持久队列和缓存编解码，仅替换来源能力、网络请求与 UTC 时间。
+    """
+    chain = _chain(tmp_path, items)
+    chain.filecache = FileCache(base=tmp_path, local_only=True)
+    clock = Mock(return_value=100_000)
+    monkeypatch.setattr("app.chain.subscribe.online.time", clock)
+    monkeypatch.setattr(subscribe_search, "SearchChain", Mock())
+    intervals = {"slow": 360, "fast": 60}
+    monkeypatch.setattr(
+        "app.chain.subscribe.resources.subscription_refresh_intervals",
+        lambda _owner, item: {k: intervals[k] for k in item.resource_sources or [] if k in intervals},
+    )
+    return chain, clock
+
+
+@pytest.mark.parametrize("redis", [False, True])
+def test_online_resume_checks_existing_subscription_without_full_search(tmp_path, monkeypatch, redis):
+    """
+    不运行定时完整搜索，单凭恢复队列即可检查活动订阅，重启和顺序、范围变更按各自进度生效。
+    """
+    item = _online_item()
+    chain, clock = _online_chain(tmp_path, monkeypatch, [
+        item, replace(_online_item(2), state="S"), replace(_online_item(3), state="N"),
+        replace(_online_item(4), state="P"), replace(_online_item(5), resource_sources=["site"]),
+    ])
+    if redis:
+        # 保留真实 Redis 编解码，只用内存替代底层连接。
+        client = Mock()
+        client.set.return_value = True
+        client.get.side_effect = lambda _key: client.set.call_args.args[1] if client.set.called else None
+        chain.filecache = RedisBackend()
+        monkeypatch.setattr(chain.filecache.redis_helper, "_connect", lambda: client)
+    calls = []
+
+    def process(subscribe, _searchchain, execution):
+        """
+        记录实际来源集合，同时模拟执行时再次收到恢复唤醒。
+        """
+        calls.append((subscribe.id, execution.source, execution.refresh_sources))
+        execution.refresh_attempts.update(dict.fromkeys(execution.refresh_sources, True))
+        if len(calls) == 1:
+            chain.resume_search_queue()
+        return subscribe
+
+    monkeypatch.setattr(chain, "_search_subscription", process)
+    chain.resume_search_queue()
+    assert calls == [(1, "online", {"fast", "slow"})]
+    state = chain.load_cache("__subscribe_online_refresh__")
+    assert next(iter(state.values()))["attempts"] == {"slow": (100_000, 0), "fast": (100_000, 0)}
+    reopened = _chain(tmp_path, [item])
+    reopened.filecache = chain.filecache
+    monkeypatch.setattr(reopened, "_search_subscription", process)
+    reopened.resume_search_queue()
+    assert len(calls) == 1
+    clock.return_value += 3600
+    reopened._next_online_check = 0
+    reopened.resume_search_queue()
+    assert calls[-1] == (1, "online", {"fast"})
+    for edited in (
+        replace(item, resource_sources=["fast", "site", "slow"]),
+        replace(item, resource_sources=["fast", "site", "slow"], resource_binding={"group": "changed"}),
+    ):
+        reopened.subscription_repository = _SubscriptionRepository([edited])
+        reopened._next_online_check = 0
+        reopened.resume_search_queue()
+    assert calls[2:] == [(1, "online", {"slow", "fast"})] * 2
+
+
+def test_online_new_and_manual_attempts_share_refresh_progress(tmp_path, monkeypatch):
+    """
+    首次和手工搜索已请求的来源不会立即重复，未实际尝试的来源仍能按期检查。
+    """
+    item = replace(_online_item(), state="N")
+    chain, _ = _online_chain(tmp_path, monkeypatch, [item])
+    calls = []
+
+    def process(subscribe, _searchchain, execution):
+        """
+        新建只请求一个来源，后续各轮按当前范围检索。
+        """
+        calls.append((execution.source, execution.refresh_sources))
+        execution.refresh_attempts["slow"] = True
+        if execution.source != "new":
+            execution.refresh_attempts["fast"] = True
+        return subscribe
+
+    monkeypatch.setattr(chain, "_search_subscription", process)
+    monkeypatch.setattr(chain, "_reset_new_subscription", Mock())
+    chain.search(state="N")
+    chain.subscription_repository = _SubscriptionRepository([replace(item, state="R")])
+    chain.resume_search_queue()
+    chain.search(sid=item.id, manual=True)
+    chain._next_online_check = 0
+    chain.resume_search_queue()
+    assert calls == [("new", None), ("online", {"fast"}), ("manual", None)]
+
+
+def test_online_resume_staggers_work_and_rechecks_after_pause(tmp_path, monkeypatch):
+    """
+    首次积压只提交有界的错峰批次，排队后暂停、取消或失去合法来源均不得执行。
+    """
+    items = [_online_item(i) for i in range(1, 11)]
+    chain, _ = _online_chain(tmp_path, monkeypatch, items)
+    queue = chain.subscription_search_repository
+    enqueue_online_refresh(chain, queue)
+    with queue._session_factory() as session:
+        tasks = session.query(SubscriptionSearchTask).order_by(SubscriptionSearchTask.position).all()
+        assert len(tasks) == 8
+        assert len({task.available_at for task in tasks}) == 8
+        for task in tasks:
+            task.available_at = "1970-01-01T00:00:00+00:00"
+        batch_id = tasks[0].batch_id
+        session.commit()
+    chain.subscription_repository = _SubscriptionRepository([
+        replace(items[0], state="S"), replace(items[1], resource_sources=["site"]), *items[2:8],
+    ])
+    search = Mock()
+    monkeypatch.setattr(chain, "_search_subscription", search)
+    chain.resume_search_queue(limit=2)
+    assert chain.get_search_batch(batch_id).skipped_count == 1
+    assert chain.cancel_search_batch(batch_id)
+    chain.resume_search_queue()
+    search.assert_not_called()
+    assert chain.get_search_batch(batch_id).cancelled_count == 6
+
+
+def test_online_request_does_not_bypass_cooldown_or_swallow_full_search(tmp_path, monkeypatch):
+    """
+    排队中不改变站点冷却，在线任务可以提升为完整搜索，认领后的提升也要保留下一轮执行。
+    """
+    chain, _ = _online_chain(tmp_path, monkeypatch, [_online_item()])
+    queue = chain.subscription_search_repository
+    delayed = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+    queue.enqueue(subscription_ids=(2,), source="fallback", priority=10)
+    first = queue.claim_next(owner="test")
+    assert queue.defer_task(task_id=first.task_id, lease_token=first.lease_token,
+                            available_at=delayed, pending_site_ids=(9,))
+    queue.enqueue(subscription_ids=(2,), source="online", priority=5)
+    assert queue.claim_next(owner="test") is None
+    with queue._session_factory() as session:
+        pending = session.query(SubscriptionSearchTask).one()
+        assert (pending.source, pending.pending_site_ids, pending.available_at) == ("fallback", [9], delayed)
+    for source, priority in (("new", 50), ("fallback", 10), ("manual", 120)):
+        queue.enqueue(subscription_ids=(1,), source="online", priority=5)
+        result = queue.enqueue(subscription_ids=(1,), source=source, priority=priority)
+        assert result.coalesced_count == 1
+        task = queue.claim_next(owner="test")
+        assert task.source == source
+        assert queue.finish_task(task_id=task.task_id, lease_token=task.lease_token, state="completed")
+
+    calls = []
+
+    def process(subscribe, _searchchain, execution):
+        """
+        运行期间到达的手工搜索不抢走租约，先完成在线检索再按完整范围执行。
+        """
+        calls.append((execution.source, execution.refresh_sources))
+        if execution.source == "online":
+            execution.refresh_attempts["fast"] = True
+            queue.enqueue(subscription_ids=(1,), source="manual", priority=120)
+        return subscribe
+
+    monkeypatch.setattr(chain, "_search_subscription", process)
+    chain.resume_search_queue()
+    assert calls == [("online", {"slow", "fast"}), ("manual", None)]
+    assert queue.claim_next(owner="test") is None
+
+
+def test_online_refresh_does_not_change_last_full_search(tmp_path, monkeypatch):
+    """
+    在线来源检查不推迟定时完整搜索，也不触发站点检索。
+    """
+    chain, _ = _online_chain(tmp_path, monkeypatch, [_online_item()])
+    apply_update = Mock()
+    target = Mock(return_value=None)
+    monkeypatch.setattr(chain, "_SubscribeChain__apply_subscribe_update", apply_update)
+    monkeypatch.setattr(subscribe_search, "MediaChain", Mock())
+    monkeypatch.setattr(subscribe_search, "prepare_search_target", target)
+    chain.resume_search_queue()
+    target.assert_called_once()
+    apply_update.assert_not_called()

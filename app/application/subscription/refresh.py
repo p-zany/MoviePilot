@@ -1,5 +1,5 @@
 """
-自动订阅刷新按站点分配每日时间片，并合并错过的触发和失败冷却。
+订阅刷新排程：站点按每日时间片调度，在线来源按独立周期调度。
 
 只保存可重建的排程事实，不作为执行队列；在途工作由调用方持有至真实结束。
 """
@@ -216,3 +216,73 @@ class RefreshSchedule:
         if not self.states:
             return None
         return datetime.fromtimestamp(min(state.next_due for state in self.states.values()), timezone.utc).isoformat()
+
+
+class OnlineRefreshSchedule:
+    """
+    逐订阅、逐来源记录实际检索时间。周期由来源即时提供，调整周期后无需清除缓存。
+    """
+
+    def __init__(self, snapshot: Any = None) -> None:
+        """
+        仅保存排程事实；具体任务、租约和取消均由持久队列管理。
+        """
+        self.snapshot: dict[str, Any] = dict(snapshot) if isinstance(snapshot, dict) else {}
+
+    def _state(self, key: str) -> dict[str, Any]:
+        """
+        忽略单条损坏的订阅进度。
+        """
+        state = self.snapshot.get(key)
+        return state if isinstance(state, dict) else {}
+
+    def _attempt(self, key: str, source: str) -> tuple[int, int]:
+        """
+        返回最近一次请求的 UTC 秒和连续失败次数。
+        """
+        attempts = self._state(key).get("attempts")
+        value = attempts.get(source) if isinstance(attempts, dict) else None
+        if isinstance(value, tuple) and len(value) == 2 and all(isinstance(v, int) and v >= 0 for v in value):
+            return value[0], value[1]
+        return 0, 0
+
+    def due(self, key: str, intervals: dict[str, int], now: int) -> frozenset[str]:
+        """
+        按分钟周期选出到期来源。失败从五分钟起指数退避，最长六小时。
+
+        :param key: 订阅身份及已保存范围的摘要
+        :param intervals: 当前获准的在线来源键及其周期分钟数
+        :param now: 当前 UTC 秒
+        :return: 到期来源键集合，实际优先级由订阅保存的顺序决定
+        """
+        result = set()
+        for source, minutes in intervals.items():
+            last, failures = self._attempt(key, source)
+            delay = min(360, 5 * 2 ** min(failures - 1, 7)) if failures else minutes
+            if not last or last > now or last + delay * 60 <= now:
+                result.add(source)
+        return frozenset(result)
+
+    def queued(self, key: str, now: int) -> bool:
+        """
+        短期合并已排队或刚取消的检查，不重复创建空批次。执行时仍按实际请求时间复核。
+        """
+        stamp = self._state(key).get("queued")
+        return isinstance(stamp, int) and 0 <= now - stamp < 300
+
+    def mark_queued(self, key: str, now: int) -> None:
+        """
+        成功提交持久队列后才标记，不能把排队视为成功检索。
+        """
+        self.snapshot[key] = {**self._state(key), "queued": now}
+
+    def record(self, key: str, attempts: dict[str, bool], now: int) -> None:
+        """
+        仅推进本次检索的来源，其他来源沿用已有进度。
+        """
+        previous = self._state(key).get("attempts")
+        updated = dict(previous) if isinstance(previous, dict) else {}
+        for source, success in attempts.items():
+            failures = self._attempt(key, source)[1]
+            updated[source] = (now, 0 if success else min(failures + 1, 8))
+        self.snapshot[key] = {"attempts": updated}

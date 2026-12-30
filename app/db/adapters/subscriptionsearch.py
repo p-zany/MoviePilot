@@ -299,6 +299,7 @@ class TransactionalSubscriptionSearchRepository:
         lease_token: str,
         state: str,
         error: Optional[str] = None,
+        executed_source: Optional[str] = None,
     ) -> bool:
         """
         以租约令牌收口任务。
@@ -309,6 +310,7 @@ class TransactionalSubscriptionSearchRepository:
                 lease_token=lease_token,
                 state=state,
                 error=error,
+                executed_source=executed_source,
             ),
             after_stage=cast(Callable[[Session, bool], None], partial(_settle_task_activity, task_id=task_id)),
         )

@@ -61,6 +61,7 @@ def skip_search_task(
         task_id=task.task_id,
         lease_token=task.lease_token,
         state="skipped",
+        executed_source=task.source,
         error=reason,
     )
 
@@ -335,6 +336,7 @@ class SubscriptionSearchTaskRunner:
                 task_id=task_id,
                 lease_token=lease_token,
                 state="failed",
+                executed_source=self.task.source,
                 error=str(err),
             )
             self.summary.record("failed", "error")
@@ -375,6 +377,7 @@ class SubscriptionSearchTaskRunner:
                 task_id=task_id,
                 lease_token=lease_token,
                 state="failed",
+                executed_source=self.task.source,
                 error="这次搜索用时过长，已停止，可稍后重试",
             )
             self.summary.record("failed", "ttl_timeout")

@@ -216,7 +216,7 @@ def test_scheduled_backup_uses_registered_database_governance(monkeypatch) -> No
 @pytest.mark.parametrize("enabled", [False, True])
 def test_subscription_search_scans_due_items_only_when_enabled(monkeypatch, enabled) -> None:
     """
-    系统开关控制到期扫描，五分钟扫描节奏与实际搜索间隔分别传递。
+    开关仅控制完整搜索到期扫描，在线刷新及持久任务恢复仍保持独立唤醒。
     """
     scheduler = _scheduler()
     scheduler._services = Mock()
@@ -233,6 +233,9 @@ def test_subscription_search_scans_due_items_only_when_enabled(monkeypatch, enab
     calls = [call for call in background_scheduler.add_job.call_args_list
              if call.kwargs.get("id") == "subscribe_search"]
     assert bool(calls) is enabled
+    recovery = [call for call in background_scheduler.add_job.call_args_list
+                if call.kwargs.get("id") == "subscribe_search_queue"]
+    assert len(recovery) == 1 and recovery[0].kwargs["seconds"] == 10
     if enabled:
         assert calls[0].kwargs["minutes"] == 5
         assert scheduler._jobs["subscribe_search"]["kwargs"]["scheduled_interval"] == 48

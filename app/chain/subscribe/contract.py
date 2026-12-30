@@ -28,6 +28,7 @@ if TYPE_CHECKING:
         transfer_history_repository: TransferHistoryRepository
         download_history_repository: Any
         eventmanager: Any
+        pluginmanager: Any
         messagehelper: Any
         rule_group_mutation_scope: Callable[..., Any]
         runtime_config: Any
