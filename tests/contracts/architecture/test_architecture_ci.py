@@ -282,7 +282,7 @@ def test_upload_artifact_actions_share_node24_major():
             actions_by_workflow[workflow_path.name] = upload_actions
 
     assert set(actions_by_workflow) == {
-        "architecture-observe.yml", "native-dependency-update.yml", "pylint.yml", "test.yml",
+        "architecture-observe.yml", "native-dependency-update.yml", "native-release.yml", "pylint.yml", "test.yml",
     }
     assert all(
         action == "actions/upload-artifact@v7"

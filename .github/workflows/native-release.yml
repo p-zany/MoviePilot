@@ -1,0 +1,157 @@
+name: Native image
+
+on:
+  push:
+    tags: ['3.*-r*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/p-zany/moviepilot
+  FRONTEND_SHA: 47e50f9335f87c7562c0d66b9ba274f3614ddc4f
+  PLUGINS_SHA: bce555afa531fb39dfa8949e0a31bc8619e69a7d
+  RESOURCES_SHA: c2e8f8c5d74b8f179bd7ba8b93d373d917411e40
+  DENO_IMAGE: denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543
+
+jobs:
+  build:
+    if: github.repository == 'p-zany/MoviePilot' && (github.event_name == 'push' || github.ref == 'refs/heads/native')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      checksum: ${{ steps.export.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release source
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/native
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^3\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]
+            test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+            test "$(python3 -c 'from version import APP_VERSION; print(APP_VERSION)')" = "v${GITHUB_REF_NAME%-r*}"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          repository: p-zany/MoviePilot-Frontend
+          ref: ${{ env.FRONTEND_SHA }}
+          path: .build/frontend
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: jxxghp/MoviePilot-Plugins
+          ref: ${{ env.PLUGINS_SHA }}
+          path: .build/plugins
+          sparse-checkout: icons
+          persist-credentials: false
+      - name: Build the pinned frontend with the corresponding icons
+        run: |
+          test "$(git -C .build/frontend rev-parse HEAD)" = "$FRONTEND_SHA"
+          test "$(git -C .build/plugins rev-parse HEAD)" = "$PLUGINS_SHA"
+          version=$(jq -r '"v" + .version' .build/frontend/package.json)
+          test "$version" = "$(python3 -c 'from version import FRONTEND_VERSION; print(FRONTEND_VERSION)')"
+          mkdir -p .build/frontend/public/plugin_icon
+          cp -a .build/plugins/icons/. .build/frontend/public/plugin_icon/
+          docker run --rm --user "$(id -u):$(id -g)" --workdir /src \
+            -v "$PWD/.build/frontend:/src" -e HOME=/tmp -e NODE_OPTIONS=--max-old-space-size=6144 \
+            node:24-bookworm bash -euc 'yarn --version | grep "^1\."; yarn install --frozen-lockfile --non-interactive; yarn build'
+          test -s .build/frontend/dist/index.html
+          cp -a .build/frontend/dist/. frontend-dist/
+          echo "$version" > frontend-dist/version.txt
+
+      - name: Build the standard image with Deno
+        run: |
+          # 从上游 Dockerfile 派生，外部前端源码、图标仓库和临时文件均留在构建上下文之外。
+          cp docker/Dockerfile .build/Dockerfile
+          printf '\nCOPY --from=%s /deno /usr/local/bin/deno\n' "$DENO_IMAGE" >> .build/Dockerfile
+          docker build --pull --platform linux/amd64 --file .build/Dockerfile \
+            --build-arg MOVIEPILOT_PYTHON_VARIANT=standard \
+            --build-arg MOVIEPILOT_PLUGINS_REF="$PLUGINS_SHA" \
+            --build-arg MOVIEPILOT_RESOURCES_REF="$RESOURCES_SHA" \
+            --build-arg MOVIEPILOT_SYSTEM_REFRESH_ID="$(date -u +%G-W%V)-$(cat docker/system-baseline)" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$GITHUB_REF_NAME" \
+            --label org.moviepilot.frontend-revision="$FRONTEND_SHA" \
+            --label org.moviepilot.plugins-revision="$PLUGINS_SHA" \
+            --label org.moviepilot.resources-revision="$RESOURCES_SHA" \
+            --label org.moviepilot.deno-image="$DENO_IMAGE" \
+            --tag moviepilot:tested .
+
+      - name: Smoke test the isolated container
+        run: |
+          cid=$(docker run --detach --network none -e DB_TYPE=sqlite -e PUID=918 -e PGID=918 \
+            -e PLUGIN_MARKET= -e PLUGIN_STATISTIC_SHARE=false -e AUTO_UPDATE_RESOURCE=false moviepilot:tested)
+          trap 'docker rm --force --volumes "$cid" >/dev/null' EXIT
+          docker exec "$cid" deno --version
+          docker exec "$cid" curl -fs --retry 100 --retry-delay 2 --retry-connrefused \
+            --max-time 3 http://127.0.0.1:3001/health/ready >/dev/null
+          docker exec "$cid" curl -fsS --max-time 5 http://127.0.0.1:3000/ | cmp frontend-dist/index.html -
+          docker exec "$cid" curl -fsS --max-time 5 http://127.0.0.1:3000/version.txt | cmp frontend-dist/version.txt -
+
+      - name: Export the exact tested image
+        if: github.event_name == 'push'
+        id: export
+        run: |
+          docker save moviepilot:tested | gzip -1 > "$RUNNER_TEMP/moviepilot.tar.gz"
+          echo "checksum=$(sha256sum "$RUNNER_TEMP/moviepilot.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: native-image
+          path: ${{ runner.temp }}/moviepilot.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'p-zany/MoviePilot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: native-ghcr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-image
+      - name: Verify image archive and source
+        env:
+          CHECKSUM: ${{ needs.build.outputs.checksum }}
+        run: |
+          echo "$CHECKSUM  moviepilot.tar.gz" | sha256sum -c -
+          docker load -i moviepilot.tar.gz
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' moviepilot:tested)" = "$GITHUB_SHA"
+
+      - name: Publish an unused release tag, then latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          scope="repository:${IMAGE#ghcr.io/}:pull,push"
+          bearer=$(curl -fsS --user "$GITHUB_ACTOR:$GH_TOKEN" --get --data-urlencode "scope=$scope" \
+            https://ghcr.io/token?service=ghcr.io | jq -er .token)
+          echo "::add-mask::$bearer"
+          status=$(curl -sS --head --output /dev/null --write-out '%{http_code}' \
+            -H "Authorization: Bearer $bearer" -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://ghcr.io/v2/${IMAGE#ghcr.io/}/manifests/$GITHUB_REF_NAME")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::不能确认固定标签可用（HTTP $status），停止发布"
+            exit 1
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag moviepilot:tested "$IMAGE:$GITHUB_REF_NAME"
+          docker push "$IMAGE:$GITHUB_REF_NAME"
+          docker tag moviepilot:tested "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          docker inspect --format '{{json .RepoDigests}}' moviepilot:tested >> "$GITHUB_STEP_SUMMARY"
