@@ -1,0 +1,37 @@
+name: Native CI
+
+on:
+  push:
+    branches: [native]
+  pull_request:
+    branches: [native]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      upstream_pr:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-tests-${{ github.workflow }}-${{ inputs.upstream_pr || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.upstream_pr && format('refs/pull/{0}/merge', inputs.upstream_pr) || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          python-version: '3.14'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked
+      - run: uv run --locked --no-sync python tests/run.py

@@ -1,0 +1,63 @@
+name: Sync v3 upstream
+
+on:
+  schedule:
+    - cron: '23 2 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-v3
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.repository == 'p-zany/MoviePilot' && github.ref == 'refs/heads/native'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr: ${{ steps.sync.outputs.pr }}
+    steps:
+      # 写权限仅供 GitHub API 使用，不检出或执行上游代码。
+      - name: Fast-forward v3 and propose a merge into native
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          status=$(gh api "$repo/compare/$GITHUB_REPOSITORY_OWNER:v3...jxxghp:v3?per_page=1" --jq .status)
+          case "$status" in
+            identical) ;;
+            ahead) gh api --method POST "$repo/merge-upstream" -f branch=v3 ;;
+            *) echo "::error::v3 与上游分叉，停止自动同步"; exit 1 ;;
+          esac
+
+          count=$(gh api "$repo/compare/native...v3?per_page=1" --jq .ahead_by)
+          if [[ "$count" == 0 ]]; then
+            echo 'native 已包含 v3 的所有提交。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          pr=$(gh api "$repo/pulls?state=open&base=native&head=$GITHUB_REPOSITORY_OWNER:v3" --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            pr=$(gh api --method POST "$repo/pulls" -f head=v3 -f base=native \
+              -f title='chore: 同步上游 v3' \
+              -f body='请核对上游变更和合并测试，手动合并并保留 v3 镜像分支。' --jq .number)
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "[查看 PR #$pr]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr)" >> "$GITHUB_STEP_SUMMARY"
+
+  # 自动 PR 的 pull_request 事件可能等待人工批准，主动验证合并结果。
+  verify:
+    needs: propose
+    if: needs.propose.outputs.pr != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/native-tests.yml
+    with:
+      upstream_pr: ${{ needs.propose.outputs.pr }}
