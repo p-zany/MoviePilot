@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
-      upstream_pr:
+      merge_sha:
         type: string
         default: ''
 
@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-tests-${{ github.workflow }}-${{ inputs.upstream_pr || github.event.pull_request.number || github.ref }}
+  group: native-tests-${{ github.workflow }}-${{ inputs.merge_sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,8 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.upstream_pr && format('refs/pull/{0}/merge', inputs.upstream_pr) || github.sha }}
+          ref: ${{ inputs.merge_sha || github.sha }}
           persist-credentials: false
+      - name: Check tested revision
+        env:
+          EXPECTED: ${{ inputs.merge_sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           python-version: '3.14'

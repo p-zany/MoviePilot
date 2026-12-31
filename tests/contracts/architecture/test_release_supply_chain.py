@@ -19,6 +19,13 @@ BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
 PR_AGENT_WORKFLOW = ROOT / ".github" / "workflows" / "pr-agent.yml"
 CODEX_EVENT_WORKFLOW = ROOT / ".github" / "workflows" / "moviepilot-codex-events.yml"
 WORKFLOW_ROOT = ROOT / ".github" / "workflows"
+NATIVE_TEST_WORKFLOW = WORKFLOW_ROOT / "native-tests.yml"
+
+# fork 的独立测试仅使用审核过的完整提交，升级时同步核对 Actions 发布版本。
+NATIVE_TEST_ACTION_REFS = {
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",  # v7
+    "astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d",  # v10.0.1
+}
 
 ALLOWED_ACTION_REFS = {
     "actions/checkout@v7",
@@ -260,19 +267,28 @@ def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
 
 def test_workflows_follow_maintained_action_channels() -> None:
     """
-    官方工具使用批准的稳定引用，不引入未知来源或手工 commit SHA。
+    上游工作流沿用受维护的版本通道，native 测试只接受指定的完整提交。
     """
+    assert NATIVE_TEST_WORKFLOW.is_file()
     for workflow_path in sorted(WORKFLOW_ROOT.glob("*.yml")):
+        native_tests = workflow_path == NATIVE_TEST_WORKFLOW
+        allowed = NATIVE_TEST_ACTION_REFS if native_tests else ALLOWED_ACTION_REFS
+        used: set[str] = set()
         workflow = _load_workflow(workflow_path)
         for job_name, job in workflow.get("jobs", {}).items():
+            if native_tests:
+                assert "uses" not in job, f"{workflow_path}:{job_name} 不应引用其他工作流"
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses:
-                    assert uses in ALLOWED_ACTION_REFS, (
+                    used.add(uses)
+                    assert uses in allowed, (
                         f"{workflow_path}:{job_name}:{step.get('name', '<unnamed>')}: {uses}"
                     )
-                    if uses == "astral-sh/setup-uv@v10.0.1":
+                    if uses.startswith("astral-sh/setup-uv@"):
                         assert "version" not in step.get("with", {})
+        if native_tests:
+            assert used == NATIVE_TEST_ACTION_REFS
 
 
 def test_all_workflows_are_valid_yaml() -> None:
